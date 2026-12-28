@@ -39,11 +39,17 @@ jobs:
       - name: Cache Cargo registry and target directory
         uses: Swatinem/rust-cache@v2
         with:
-          key: armv7-unknown-linux-musleabihf
+          key: armv7-unknown-linux-musleabihf-v2
 
       - name: Build statically linked ARMv7 release binary for Kindle
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
+          AR: armv7-unknown-linux-musleabihf-ar
+          LD: armv7-unknown-linux-musleabihf-ld
+          RANLIB: armv7-unknown-linux-musleabihf-ranlib
+          OBJCOPY: armv7-unknown-linux-musleabihf-objcopy
+          HOST_CC: gcc
+          HOST_AR: ar
           BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_musleabihf: "--sysroot=/usr/local/musl/armv7-unknown-linux-musleabihf -target armv7-unknown-linux-musleabihf"
         run: |
           cargo build --release --target armv7-unknown-linux-musleabihf
