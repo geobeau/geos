@@ -1,10 +1,41 @@
 use std::fs;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::font::Font;
 use crate::library::Book;
+use crate::wifi::{WifiNetwork, WifiStatus};
 
 pub const COLOR_BLACK: u8 = 0x00;
 pub const COLOR_WHITE: u8 = 0xFF;
+
+const TZ_AUTO: i32 = i32::MIN;
+static TZ_OFFSET_MINS: AtomicI32 = AtomicI32::new(TZ_AUTO);
+
+pub fn set_tz_offset_mins(offset: Option<i32>) {
+    let val = match offset {
+        Some(mins) => mins.clamp(-720, 840),
+        None => TZ_AUTO,
+    };
+    TZ_OFFSET_MINS.store(val, Ordering::Relaxed);
+}
+
+pub fn format_tz_offset(offset: Option<i32>) -> String {
+    match offset {
+        None => String::from("Auto"),
+        Some(mins) => {
+            let mins = mins.clamp(-720, 840);
+            let sign = if mins < 0 { '-' } else { '+' };
+            let abs = mins.abs();
+            let h = abs / 60;
+            let m = abs % 60;
+            if m == 0 {
+                format!("UTC{}{}", sign, h)
+            } else {
+                format!("UTC{}{}:{:02}", sign, h, m)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -61,7 +92,14 @@ fn read_local_hhmm() -> String {
         let mut now: libc::time_t = 0;
         libc::time(&mut now);
         let mut tm: libc::tm = std::mem::zeroed();
-        if !libc::localtime_r(&now, &mut tm).is_null() {
+        let offset = TZ_OFFSET_MINS.load(Ordering::Relaxed);
+        let ok = if offset == TZ_AUTO {
+            !libc::localtime_r(&now, &mut tm).is_null()
+        } else {
+            let shifted = now.saturating_add((offset as libc::time_t) * 60);
+            !libc::gmtime_r(&shifted, &mut tm).is_null()
+        };
+        if ok {
             return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
         }
     }
@@ -279,11 +317,35 @@ pub enum LibraryAction {
 pub enum MenuAction {
     ToggleAutoDownload,
     ToggleNightMode,
+    ToggleWifi,
+    OpenWifi,
+    TzDec,
+    TzInc,
+    TzReset,
     CheckUpdate,
     OpenSurprise,
     Back,
     Quit,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiAction {
+    ToggleWifi,
+    Scan,
+    Select(usize),
+    ScrollUp,
+    ScrollDown,
+    Back,
+    Quit,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardMode {
+    Lower,
+    Upper,
+    Symbols,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +356,8 @@ pub enum KeyAction {
     Clear,
     Cancel,
     Ok,
+    ToggleShift,
+    ToggleSymbols,
     None,
 }
 
@@ -332,12 +396,29 @@ pub enum SyncDialogAction {
     None,
 }
 
+pub const WIFI_VISIBLE_ROWS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuLayout {
     pub auto_dl_row: Rect,
     pub night_mode_row: Rect,
+    pub wifi_toggle_btn: Rect,
+    pub wifi_networks_btn: Rect,
+    pub tz_dec_btn: Rect,
+    pub tz_reset_btn: Rect,
+    pub tz_inc_btn: Rect,
     pub update_btn: Rect,
     pub surprise_btn: Rect,
+    pub back_btn: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WifiLayout {
+    pub toggle_btn: Rect,
+    pub scan_btn: Rect,
+    pub scroll_up_btn: Rect,
+    pub scroll_dn_btn: Rect,
+    pub row_rects: Vec<(Rect, usize)>,
     pub back_btn: Rect,
 }
 
@@ -345,6 +426,8 @@ pub struct MenuLayout {
 pub struct KeyboardLayout {
     pub panel: Rect,
     pub keys: Vec<(Rect, char)>,
+    pub shift_btn: Rect,
+    pub sym_btn: Rect,
     pub del_btn: Rect,
     pub space_btn: Rect,
     pub clear_btn: Rect,
@@ -378,6 +461,7 @@ pub struct Ui {
     pub char_w: i32,
     pub line_h: i32,
     pub row_gap: i32,
+    #[allow(dead_code)]
     pub max_chars: usize,
     pub remote_icon: char,
     pub quit_btn: Rect,
@@ -1240,46 +1324,55 @@ impl Ui {
         LibraryAction::None
     }
 
-    /// Computes hitboxes for the Library Menu / Settings screen (`0x280ffc` + OTA Update button).
+    /// Computes hitboxes for the Library Menu / Settings screen (`1072x1448`, zero overlaps).
     pub fn menu_layout(&self) -> MenuLayout {
         let box_x = 24;
-        let box_w = self.width - 48;
-        let btn_x = box_x + 16;
-        let btn_w = box_w - 32;
+        let box_w = self.width - 48; // 1024
+        let btn_x = box_x + 16; // 40
+        let btn_w = box_w - 32; // 992
         let btn_h = 92;
 
-        // Section 1: BookOrbit (`y = 92..256`)
-        let auto_dl_row = Rect::new(btn_x, 134, btn_w, btn_h);
-        // Section 2: Appearance / Night mode (`y = 288..452`)
-        let night_mode_row = Rect::new(btn_x, 330, btn_w, btn_h);
-        // Section 3: System / OTA Update (`y = 484..648`)
-        let update_btn = Rect::new(btn_x, 526, btn_w, btn_h);
-        // Section 4: Beta / Surprise (`y = 680..844`)
-        let surprise_btn = Rect::new(btn_x, 722, btn_w, btn_h);
-        // Bottom Back button
+        // Section 1: BookOrbit (`y = 84..232`)
+        let auto_dl_row = Rect::new(btn_x, 118, btn_w, btn_h);
+        // Section 2: Appearance (`y = 256..404`)
+        let night_mode_row = Rect::new(btn_x, 290, btn_w, btn_h);
+        // Section 3: Network & Time (`y = 428..688`)
+        let half_w = (btn_w - 16) / 2; // 488
+        let wifi_toggle_btn = Rect::new(btn_x, 462, half_w, btn_h);
+        let wifi_networks_btn = Rect::new(btn_x + half_w + 16, 462, btn_w - half_w - 16, btn_h);
+        let step_w = 120;
+        let tz_dec_btn = Rect::new(btn_x, 570, step_w, btn_h);
+        let tz_reset_btn = Rect::new(btn_x + step_w + 16, 570, btn_w - 2 * (step_w + 16), btn_h);
+        let tz_inc_btn = Rect::new(btn_x + btn_w - step_w, 570, step_w, btn_h);
+        // Section 4: System / OTA Update (`y = 712..860`)
+        let update_btn = Rect::new(btn_x, 746, btn_w, btn_h);
+        // Section 5: Beta / Surprise (`y = 884..1032`)
+        let surprise_btn = Rect::new(btn_x, 918, btn_w, btn_h);
+        // Bottom Back button (`y = 1332..1424`)
         let back_btn = Rect::new(box_x, self.height - 116, box_w, btn_h);
 
         MenuLayout {
             auto_dl_row,
             night_mode_row,
+            wifi_toggle_btn,
+            wifi_networks_btn,
+            tz_dec_btn,
+            tz_reset_btn,
+            tz_inc_btn,
             update_btn,
             surprise_btn,
             back_btn,
         }
     }
 
-    /// Renders the Settings / Menu screen with BookOrbit, Appearance, System OTA, and Beta sections.
-    pub fn draw_menu(
+    /// Draws a simple double-ruled modal header bar (`" Menu "`, `" Wi-Fi "`, etc.) + battery + `[X]`.
+    fn draw_subscreen_header(
         &mut self,
         buf: &mut [u8],
         stride: usize,
-        auto_download: bool,
-        night_mode: bool,
+        title: &str,
         status: &SysStatus,
-    ) -> MenuLayout {
-        buf.fill(COLOR_BLACK);
-
-        // Top double-ruled bar with " Menu " on left and "[X]" on right.
+    ) {
         let cy = self.top_h / 2;
         fill_rect(
             buf,
@@ -1295,7 +1388,6 @@ impl Ui {
         );
 
         let ty = (self.top_h - self.line_h) / 2;
-        let title = " Menu ";
         let tw = title.chars().count() as i32 * self.char_w;
         fill_rect(
             buf,
@@ -1305,7 +1397,7 @@ impl Ui {
         );
         self.font.draw_text(buf, stride, 24, ty, title, COLOR_WHITE);
 
-        // Status pills (WiFi + Battery + [X]) on right side of menu top bar
+        // Right-aligned [X]
         let quit_txt = "[X]";
         let qw = quit_txt.chars().count() as i32 * self.char_w;
         let qx = self.width - qw - 24;
@@ -1318,6 +1410,7 @@ impl Ui {
         self.font
             .draw_text(buf, stride, qx, ty, quit_txt, COLOR_WHITE);
 
+        // Battery icon to the left of [X]
         let batt_w = (7 * self.char_w) / 2;
         let batt_h = (8 * self.line_h) / 10;
         let bx = qx - batt_w - 36;
@@ -1340,12 +1433,42 @@ impl Ui {
             COLOR_WHITE,
         );
 
+        // Clock pill to the left of battery
+        let cw = status.time.chars().count() as i32 * self.char_w;
+        let cx = bx - cw - 36;
+        if cx > 36 + tw {
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(cx - 8, ty, cw + 16, self.line_h),
+                COLOR_BLACK,
+            );
+            self.font
+                .draw_text(buf, stride, cx, ty, &status.time, COLOR_WHITE);
+        }
+    }
+
+    /// Renders the Settings / Menu screen with BookOrbit, Appearance, Network & Time, System OTA, and Beta sections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_menu(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        auto_download: bool,
+        night_mode: bool,
+        wifi_enabled: bool,
+        tz_offset: Option<i32>,
+        status: &SysStatus,
+    ) -> MenuLayout {
+        buf.fill(COLOR_BLACK);
+        self.draw_subscreen_header(buf, stride, " Menu ", status);
+
         let layout = self.menu_layout();
         let box_x = 24;
         let box_w = self.width - 48;
 
-        // Section 1: BookOrbit
-        let bo_box = Rect::new(box_x, 92, box_w, 164);
+        // Section 1: BookOrbit (`y = 84..232`)
+        let bo_box = Rect::new(box_x, 84, box_w, 148);
         self.draw_box(buf, stride, bo_box, " BookOrbit ");
         draw_rect(buf, stride, layout.auto_dl_row, COLOR_WHITE);
 
@@ -1376,8 +1499,8 @@ impl Ui {
             ly += self.line_h;
         }
 
-        // Section 2: Appearance (Night mode toggle)
-        let app_box = Rect::new(box_x, 288, box_w, 164);
+        // Section 2: Appearance (`y = 256..404`)
+        let app_box = Rect::new(box_x, 256, box_w, 148);
         self.draw_box(buf, stride, app_box, " Appearance ");
         draw_rect(buf, stride, layout.night_mode_row, COLOR_WHITE);
         let nm_toggle = if night_mode { "[ON]" } else { "[OFF]" };
@@ -1395,8 +1518,59 @@ impl Ui {
             COLOR_WHITE,
         );
 
-        // Section 3: System (OTA Update button)
-        let sys_box = Rect::new(box_x, 484, box_w, 164);
+        // Section 3: Network & Time (`y = 428..688`)
+        let nt_box = Rect::new(box_x, 428, box_w, 260);
+        self.draw_box(buf, stride, nt_box, " Network & Time ");
+
+        // Row 1: Wi-Fi toggle + Networks >
+        draw_rect(buf, stride, layout.wifi_toggle_btn, COLOR_WHITE);
+        let wt_y = layout.wifi_toggle_btn.y + (layout.wifi_toggle_btn.h - self.line_h) / 2;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.wifi_toggle_btn.x + 20,
+            wt_y,
+            "Wi-Fi",
+            COLOR_WHITE,
+        );
+        let wf_state = if wifi_enabled { "[ON]" } else { "[OFF]" };
+        let wf_sw = wf_state.chars().count() as i32 * self.char_w;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.wifi_toggle_btn.x + layout.wifi_toggle_btn.w - wf_sw - 20,
+            wt_y,
+            wf_state,
+            COLOR_WHITE,
+        );
+
+        draw_rect(buf, stride, layout.wifi_networks_btn, COLOR_WHITE);
+        let wn_y = layout.wifi_networks_btn.y + (layout.wifi_networks_btn.h - self.line_h) / 2;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.wifi_networks_btn.x + 20,
+            wn_y,
+            "Networks",
+            COLOR_WHITE,
+        );
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.wifi_networks_btn.x + layout.wifi_networks_btn.w - self.char_w - 20,
+            wn_y,
+            ">",
+            COLOR_WHITE,
+        );
+
+        // Row 2: Timezone [-]  [Timezone: Auto / UTC+1]  [+]
+        self.draw_button(buf, stride, layout.tz_dec_btn, "[-]", false);
+        let tz_label = format!("Timezone: {}", format_tz_offset(tz_offset));
+        self.draw_button(buf, stride, layout.tz_reset_btn, &tz_label, false);
+        self.draw_button(buf, stride, layout.tz_inc_btn, "[+]", false);
+
+        // Section 4: System (OTA Update button, `y = 712..860`)
+        let sys_box = Rect::new(box_x, 712, box_w, 148);
         self.draw_box(buf, stride, sys_box, " System ");
         draw_rect(buf, stride, layout.update_btn, COLOR_WHITE);
         let uy = layout.update_btn.y + (layout.update_btn.h - self.line_h) / 2;
@@ -1419,8 +1593,8 @@ impl Ui {
             COLOR_WHITE,
         );
 
-        // Section 4: Beta (Anki flashcard launcher)
-        let beta_box = Rect::new(box_x, 680, box_w, 164);
+        // Section 5: Beta (Anki flashcard launcher, `y = 884..1032`)
+        let beta_box = Rect::new(box_x, 884, box_w, 148);
         self.draw_box(buf, stride, beta_box, " Beta ");
         draw_rect(buf, stride, layout.surprise_btn, COLOR_WHITE);
         let sy = layout.surprise_btn.y + (layout.surprise_btn.h - self.line_h) / 2;
@@ -1457,6 +1631,21 @@ impl Ui {
         if layout.night_mode_row.contains(x, y) {
             return MenuAction::ToggleNightMode;
         }
+        if layout.wifi_toggle_btn.contains(x, y) {
+            return MenuAction::ToggleWifi;
+        }
+        if layout.wifi_networks_btn.contains(x, y) {
+            return MenuAction::OpenWifi;
+        }
+        if layout.tz_dec_btn.contains(x, y) {
+            return MenuAction::TzDec;
+        }
+        if layout.tz_reset_btn.contains(x, y) {
+            return MenuAction::TzReset;
+        }
+        if layout.tz_inc_btn.contains(x, y) {
+            return MenuAction::TzInc;
+        }
         if layout.update_btn.contains(x, y) {
             return MenuAction::CheckUpdate;
         }
@@ -1469,8 +1658,230 @@ impl Ui {
         MenuAction::None
     }
 
+    /// Renders the Wi-Fi Networks management screen (`1072x1448`).
+    pub fn draw_wifi_screen(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        wifi_status: &WifiStatus,
+        networks: &[WifiNetwork],
+        scroll: usize,
+        status: &SysStatus,
+    ) -> WifiLayout {
+        buf.fill(COLOR_BLACK);
+        self.draw_subscreen_header(buf, stride, " Wi-Fi ", status);
+
+        let box_x = 24;
+        let box_w = self.width - 48; // 1024
+
+        // Status box (`y = 84..192`)
+        let status_box = Rect::new(box_x, 84, box_w, 108);
+        self.draw_box(buf, stride, status_box, " Status ");
+        let status_line = if !wifi_status.enabled {
+            String::from("Off")
+        } else if wifi_status.connected {
+            let ssid = wifi_status.ssid.as_deref().unwrap_or("Unknown");
+            match wifi_status.ip.as_deref() {
+                Some(ip) if !ip.is_empty() => format!("Connected: {} ({})", ssid, ip),
+                _ => format!("Connected: {}", ssid),
+            }
+        } else {
+            String::from("Not connected")
+        };
+        let max_status_cols = ((box_w - 40) / self.char_w).max(8) as usize;
+        let status_trunc = truncate_text(&status_line, max_status_cols);
+        self.font
+            .draw_text(buf, stride, box_x + 20, 122, &status_trunc, COLOR_WHITE);
+
+        // Action row (`y = 212..304`, `h = 92`)
+        let half_w = (box_w - 16) / 2; // 504
+        let toggle_btn = Rect::new(box_x, 212, half_w, 92);
+        let scan_btn = Rect::new(box_x + half_w + 16, 212, box_w - half_w - 16, 92);
+        let toggle_lbl = if wifi_status.enabled {
+            "Wi-Fi [ON]"
+        } else {
+            "Wi-Fi [OFF]"
+        };
+        self.draw_button(buf, stride, toggle_btn, toggle_lbl, false);
+        self.draw_button(buf, stride, scan_btn, "Scan", false);
+
+        // Networks box (`y = 336..1312`, `h = 976`)
+        let net_box = Rect::new(box_x, 336, box_w, 976);
+        let net_title = if networks.is_empty() {
+            String::from(" Networks ")
+        } else {
+            format!(" Networks ({}) ", networks.len())
+        };
+        self.draw_box(buf, stride, net_box, &net_title);
+
+        let needs_scroll = networks.len() > WIFI_VISIBLE_ROWS;
+        let scroll_x = box_x + box_w - 48; // 1000
+        let scroll_up_btn = if needs_scroll {
+            Rect::new(scroll_x, 368, 36, 72)
+        } else {
+            Rect::default()
+        };
+        let scroll_dn_btn = if needs_scroll {
+            Rect::new(scroll_x, 1224, 36, 72)
+        } else {
+            Rect::default()
+        };
+
+        let row_x = box_x + 16; // 40
+        let row_w = if needs_scroll {
+            box_w - 76 // 948
+        } else {
+            box_w - 32 // 992
+        };
+        let row_h = 104;
+        let row_gap = 10;
+        let mut row_rects = Vec::new();
+
+        if !wifi_status.enabled {
+            self.font.draw_text(
+                buf,
+                stride,
+                row_x + 12,
+                390,
+                "Wi-Fi is turned off",
+                COLOR_WHITE,
+            );
+        } else if networks.is_empty() {
+            self.font.draw_text(
+                buf,
+                stride,
+                row_x + 12,
+                390,
+                "No networks found - tap Scan",
+                COLOR_WHITE,
+            );
+        } else {
+            let start = scroll.min(networks.len().saturating_sub(1));
+            let end = (start + WIFI_VISIBLE_ROWS).min(networks.len());
+            let mut cur_y = 374;
+
+            for (offset, net) in networks[start..end].iter().enumerate() {
+                let net_idx = start + offset;
+                let r = Rect::new(row_x, cur_y, row_w, row_h);
+                let (bg, fg) = if net.active {
+                    (COLOR_WHITE, COLOR_BLACK)
+                } else {
+                    (COLOR_BLACK, COLOR_WHITE)
+                };
+                fill_rect(buf, stride, r, bg);
+                draw_rect(buf, stride, r, COLOR_WHITE);
+
+                // Signal bars (1..=4 vertical bars on left)
+                let bars = crate::wifi::signal_bars(net.rssi) as i32;
+                let bar_base_x = r.x + 16;
+                let bar_bottom = r.y + (r.h + 32) / 2;
+                for b in 0..4 {
+                    let bh = (b + 1) * 8;
+                    let bx = bar_base_x + b * 9;
+                    let br = Rect::new(bx, bar_bottom - bh, 6, bh);
+                    if b < bars {
+                        fill_rect(buf, stride, br, fg);
+                    } else {
+                        draw_rect(buf, stride, br, fg);
+                    }
+                }
+
+                // Right-side tags: [Lock]/[Open] + [Saved]/[*]
+                let sec_tag = if net.secured { "[Lock]" } else { "[Open]" };
+                let state_tag = if net.active {
+                    " [*]"
+                } else if net.saved_id.is_some() {
+                    " [Saved]"
+                } else {
+                    ""
+                };
+                let right_badge = format!("{}{}", sec_tag, state_tag);
+                let badge_w = right_badge.chars().count() as i32 * self.char_w;
+                let badge_x = r.x + r.w - badge_w - 16;
+                let text_y = r.y + (r.h - self.line_h) / 2;
+                self.font
+                    .draw_text(buf, stride, badge_x, text_y, &right_badge, fg);
+
+                // SSID between signal bars and right badges
+                let ssid_x = bar_base_x + 44;
+                let ssid_max_cols = ((badge_x - ssid_x - 16) / self.char_w).max(4) as usize;
+                let ssid_txt = truncate_text(&net.ssid, ssid_max_cols);
+                self.font
+                    .draw_text(buf, stride, ssid_x, text_y, &ssid_txt, fg);
+
+                row_rects.push((r, net_idx));
+                cur_y += row_h + row_gap;
+            }
+        }
+
+        if needs_scroll {
+            self.draw_scrollbar(
+                buf,
+                stride,
+                scroll_x,
+                368,
+                1296,
+                networks.len(),
+                WIFI_VISIBLE_ROWS,
+                scroll,
+            );
+        }
+
+        let back_btn = Rect::new(box_x, self.height - 116, box_w, 92);
+        self.draw_button(buf, stride, back_btn, "Back", false);
+
+        WifiLayout {
+            toggle_btn,
+            scan_btn,
+            scroll_up_btn,
+            scroll_dn_btn,
+            row_rects,
+            back_btn,
+        }
+    }
+
+    pub fn hit_wifi_screen(&self, layout: &WifiLayout, x: i32, y: i32) -> WifiAction {
+        if self.quit_btn.contains(x, y) {
+            return WifiAction::Quit;
+        }
+        if layout.toggle_btn.contains(x, y) {
+            return WifiAction::ToggleWifi;
+        }
+        if layout.scan_btn.contains(x, y) {
+            return WifiAction::Scan;
+        }
+        if layout.scroll_up_btn.contains(x, y) {
+            return WifiAction::ScrollUp;
+        }
+        if layout.scroll_dn_btn.contains(x, y) {
+            return WifiAction::ScrollDown;
+        }
+        if layout.back_btn.contains(x, y) {
+            return WifiAction::Back;
+        }
+        for &(r, idx) in &layout.row_rects {
+            if r.contains(x, y) {
+                return WifiAction::Select(idx);
+            }
+        }
+        WifiAction::None
+    }
+
     /// Renders the on-screen QWERTY search keyboard modal (`0x278d08..0x279ec0`).
     pub fn draw_keyboard(&mut self, buf: &mut [u8], stride: usize, query: &str) -> KeyboardLayout {
+        self.draw_keyboard_modal(buf, stride, "Search", query, KeyboardMode::Lower, false)
+    }
+
+    /// Renders a full keyboard modal supporting Lowercase, UPPERCASE, and Symbols + optional masking.
+    pub fn draw_keyboard_modal(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        title: &str,
+        text: &str,
+        mode: KeyboardMode,
+        mask: bool,
+    ) -> KeyboardLayout {
         let panel_w = self.width - 16; // 1056
         let panel_h = self.line_h * 2 + 560; // 640
         let panel_x = 8;
@@ -1486,27 +1897,51 @@ impl Ui {
             COLOR_WHITE,
         );
 
-        // Title + Query input line
+        // Title + Input line
         let title_y = panel_y + 24;
+        let max_t = ((panel_w - 56) / self.char_w).max(4) as usize;
+        let title_trunc = truncate_text(title, max_t);
         self.font
-            .draw_text(buf, stride, 36, title_y, "Search", COLOR_WHITE);
+            .draw_text(buf, stride, 36, title_y, &title_trunc, COLOR_WHITE);
 
         let input_y = title_y + self.line_h + 10;
         let input_rect = Rect::new(36, input_y, panel_w - 56, self.line_h + 16);
         draw_rect(buf, stride, input_rect, COLOR_WHITE);
         let max_q = ((input_rect.w - 24) / self.char_w).max(1) as usize;
-        let q_show = format!("{}_", truncate_text(query, max_q.saturating_sub(1)));
+        let visible_text = if mask {
+            let n = text.chars().count();
+            let capped = n.min(max_q.saturating_sub(1));
+            format!("{}_", "*".repeat(capped))
+        } else {
+            let chars: Vec<char> = text.chars().collect();
+            let cap = max_q.saturating_sub(1);
+            let tail: String = if chars.len() > cap {
+                chars[chars.len() - cap..].iter().collect()
+            } else {
+                text.to_string()
+            };
+            format!("{}_", tail)
+        };
         self.font.draw_text(
             buf,
             stride,
             input_rect.x + 12,
             input_rect.y + 8,
-            &q_show,
+            &visible_text,
             COLOR_WHITE,
         );
 
-        // 4 QWERTY rows: key size 94x90, stride 100 (`0x278e70..0x279300`)
-        let rows = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+        // 4 key rows: key size 94x90, stride 100
+        let rows: [&str; 4] = match mode {
+            KeyboardMode::Lower => ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"],
+            KeyboardMode::Upper => ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
+            KeyboardMode::Symbols => [
+                "!@#$%^&*()",
+                "-_=+[]{}|;",
+                ":'\",.<>/?",
+                "`~\\0123",
+            ],
+        };
         let key_w = 94;
         let key_h = 90;
         let key_step_x = 100;
@@ -1515,7 +1950,7 @@ impl Ui {
         let start_y = input_rect.y + input_rect.h + 18;
 
         for (ri, row_str) in rows.iter().enumerate() {
-            let count = row_str.len() as i32;
+            let count = row_str.chars().count() as i32;
             let row_total_w = (count - 1) * key_step_x + key_w;
             let rx0 = panel_x + (panel_w - row_total_w) / 2;
             let ry = start_y + ri as i32 * key_step_y;
@@ -1530,6 +1965,22 @@ impl Ui {
                 keys.push((kr, ch));
             }
         }
+
+        // Shift and Symbols buttons flanking Row 3 (which has 7 keys centered at x=189..883)
+        let row3_y = start_y + 3 * key_step_y;
+        let shift_btn = Rect::new(36, row3_y, 140, key_h);
+        let sym_btn = Rect::new(panel_x + panel_w - 28 - 140, row3_y, 140, key_h);
+        let (shift_lbl, shift_inv) = match mode {
+            KeyboardMode::Lower => ("ABC", false),
+            KeyboardMode::Upper => ("ABC", true),
+            KeyboardMode::Symbols => ("abc", false),
+        };
+        let (sym_lbl, sym_inv) = match mode {
+            KeyboardMode::Symbols => ("abc", true),
+            _ => ("!@#", false),
+        };
+        self.draw_button(buf, stride, shift_btn, shift_lbl, shift_inv);
+        self.draw_button(buf, stride, sym_btn, sym_lbl, sym_inv);
 
         // Bottom control row: Del, Space, Clear, Cancel, OK
         let by = start_y + 4 * key_step_y;
@@ -1558,6 +2009,8 @@ impl Ui {
         KeyboardLayout {
             panel,
             keys,
+            shift_btn,
+            sym_btn,
             del_btn,
             space_btn,
             clear_btn,
@@ -1571,6 +2024,12 @@ impl Ui {
             if r.contains(x, y) {
                 return KeyAction::Char(ch);
             }
+        }
+        if layout.shift_btn.contains(x, y) {
+            return KeyAction::ToggleShift;
+        }
+        if layout.sym_btn.contains(x, y) {
+            return KeyAction::ToggleSymbols;
         }
         if layout.del_btn.contains(x, y) {
             return KeyAction::Del;

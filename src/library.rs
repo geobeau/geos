@@ -50,6 +50,7 @@ pub struct SavedPos {
 pub struct Settings {
     pub auto_download: bool,
     pub night_mode: bool,
+    pub tz_offset_mins: Option<i32>,
 }
 
 static POSITIONS: Mutex<Option<HashMap<String, SavedPos>>> = Mutex::new(None);
@@ -535,6 +536,14 @@ pub fn load_settings() -> Settings {
             match k.trim() {
                 "auto_download" => settings.auto_download = v.trim() == "true",
                 "night_mode" => settings.night_mode = v.trim() == "true",
+                "tz_offset" => {
+                    let val = v.trim();
+                    if val.eq_ignore_ascii_case("auto") || val.is_empty() {
+                        settings.tz_offset_mins = None;
+                    } else if let Ok(mins) = val.parse::<i32>() {
+                        settings.tz_offset_mins = Some(mins.clamp(-720, 840));
+                    }
+                }
                 _ => {}
             }
         }
@@ -544,9 +553,13 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(settings: &Settings) {
     let _ = fs::create_dir_all(STATE_DIR);
+    let tz_val = match settings.tz_offset_mins {
+        None => "auto".to_string(),
+        Some(mins) => mins.clamp(-720, 840).to_string(),
+    };
     let content = format!(
-        "auto_download={}\nnight_mode={}\n",
-        settings.auto_download, settings.night_mode
+        "auto_download={}\nnight_mode={}\ntz_offset={}\n",
+        settings.auto_download, settings.night_mode, tz_val
     );
     let _ = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()

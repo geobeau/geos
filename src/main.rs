@@ -7,6 +7,7 @@ mod matching;
 mod ota;
 mod render;
 mod ui;
+mod wifi;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -14,7 +15,7 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,9 +29,11 @@ use crate::library::{Book, SavedPos, Settings};
 use crate::ota::OtaResult;
 use crate::render::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::ui::{
-    read_sys_status, JumpBarLayout, KeyAction, LibraryAction, MenuAction, ReaderAction,
-    ReaderMenuAction, ReaderUi, Rect, SyncDialogAction, SysStatus, TextSizeAction, Ui,
+    format_tz_offset, read_sys_status, set_tz_offset_mins, JumpBarLayout, KeyAction, KeyboardMode,
+    LibraryAction, MenuAction, ReaderAction, ReaderMenuAction, ReaderUi, Rect, SyncDialogAction,
+    SysStatus, TextSizeAction, Ui, WifiAction, WIFI_VISIBLE_ROWS,
 };
+use crate::wifi::WifiNetwork;
 
 // Framebuffer & Kindle MXCFB e-ink controller ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
@@ -614,6 +617,7 @@ fn main() {
 
     let (wave_mode, update_mode) = parse_wave(&wave_name);
     let mut settings = library::load_settings();
+    set_tz_offset_mins(settings.tz_offset_mins);
     let mut touch = Touch::open(fb.width, fb.height);
 
     if let Some(path) = book_path {
@@ -880,6 +884,15 @@ fn run_library(
                 SyncEvent::Manifest(entries) => {
                     eprintln!("[kr] remote list: {} books", entries.len());
                     syncing = false;
+                    let prev_books_len = books.len();
+                    let prev_snapshot: Vec<(String, String, bool)> = filtered
+                        .iter()
+                        .filter_map(|&idx| {
+                            books
+                                .get(idx)
+                                .map(|b| (b.path.clone(), b.title.clone(), b.remote.is_some()))
+                        })
+                        .collect();
                     let prev_key = filtered
                         .get(selected)
                         .and_then(|&idx| books.get(idx))
@@ -898,7 +911,17 @@ fn run_library(
                     }
                     let max_sc = ui.max_scroll(&books, &filtered, !search_query.is_empty());
                     scroll = scroll.min(max_sc);
-                    cover = load_selected_cover(&ui, &books, &filtered, selected);
+
+                    let new_snapshot: Vec<(String, String, bool)> = filtered
+                        .iter()
+                        .filter_map(|&idx| {
+                            books
+                                .get(idx)
+                                .map(|b| (b.path.clone(), b.title.clone(), b.remote.is_some()))
+                        })
+                        .collect();
+                    let visible_changed =
+                        books.len() != prev_books_len || new_snapshot != prev_snapshot;
 
                     let remote_only: Vec<RemoteBook> =
                         books.iter().filter_map(|b| b.remote.clone()).collect();
@@ -919,7 +942,12 @@ fn run_library(
                             }
                         }
                     }
-                    need_full_redraw = true;
+                    if visible_changed {
+                        cover = load_selected_cover(&ui, &books, &filtered, selected);
+                        need_full_redraw = true;
+                    } else {
+                        need_status_refresh = true;
+                    }
                 }
                 SyncEvent::Error(msg) => {
                     eprintln!("[kr] remote error: {}", msg);
@@ -1115,7 +1143,7 @@ fn run_library(
                 sm.as_deref(),
                 toast.as_ref().map(|(m, _)| m.as_str()),
                 WAVEFORM_MODE_GC16,
-                UPDATE_MODE_FULL,
+                UPDATE_MODE_PARTIAL,
             );
         } else if need_cover_refresh || need_detail_refresh || need_status_refresh {
             let sm = format_sync_status(syncing, auto_dl, ota_rx.is_some());
@@ -1190,7 +1218,7 @@ fn run_library(
                     sm.as_deref(),
                     toast.as_ref().map(|(m, _)| m.as_str()),
                     WAVEFORM_MODE_GC16,
-                    UPDATE_MODE_FULL,
+                    UPDATE_MODE_PARTIAL,
                 );
             }
             continue;
@@ -1303,7 +1331,7 @@ fn run_library(
                             sm.as_deref(),
                             toast.as_ref().map(|(m, _)| m.as_str()),
                             WAVEFORM_MODE_GC16,
-                            UPDATE_MODE_FULL,
+                            UPDATE_MODE_PARTIAL,
                         );
                     } else {
                         let path = books[book_idx].path.clone();
@@ -1383,7 +1411,7 @@ fn run_library(
                     sm.as_deref(),
                     toast.as_ref().map(|(m, _)| m.as_str()),
                     WAVEFORM_MODE_GC16,
-                    UPDATE_MODE_FULL,
+                    UPDATE_MODE_PARTIAL,
                 );
             }
             LibraryAction::Search => {
@@ -1409,7 +1437,7 @@ fn run_library(
                     sm.as_deref(),
                     toast.as_ref().map(|(m, _)| m.as_str()),
                     WAVEFORM_MODE_GC16,
-                    UPDATE_MODE_FULL,
+                    UPDATE_MODE_PARTIAL,
                 );
             }
             LibraryAction::ClearSearch => {
@@ -1434,7 +1462,7 @@ fn run_library(
                         sm.as_deref(),
                         toast.as_ref().map(|(m, _)| m.as_str()),
                         WAVEFORM_MODE_GC16,
-                        UPDATE_MODE_FULL,
+                        UPDATE_MODE_PARTIAL,
                     );
                 }
             }
@@ -1460,7 +1488,7 @@ fn run_library(
                     sm.as_deref(),
                     toast.as_ref().map(|(m, _)| m.as_str()),
                     WAVEFORM_MODE_GC16,
-                    UPDATE_MODE_FULL,
+                    UPDATE_MODE_PARTIAL,
                 );
             }
             LibraryAction::ScrollUp => {
@@ -1483,7 +1511,7 @@ fn run_library(
                         sm.as_deref(),
                         toast.as_ref().map(|(m, _)| m.as_str()),
                         WAVEFORM_MODE_GC16,
-                        UPDATE_MODE_FULL,
+                        UPDATE_MODE_PARTIAL,
                     );
                 }
             }
@@ -1507,7 +1535,7 @@ fn run_library(
                         sm.as_deref(),
                         toast.as_ref().map(|(m, _)| m.as_str()),
                         WAVEFORM_MODE_GC16,
-                        UPDATE_MODE_FULL,
+                        UPDATE_MODE_PARTIAL,
                     );
                 }
             }
@@ -1601,7 +1629,443 @@ fn run_search_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, initial: &str) 
             }
             KeyAction::Cancel => return None,
             KeyAction::Ok => return Some(query),
+            KeyAction::ToggleShift | KeyAction::ToggleSymbols | KeyAction::None => {}
+        }
+    }
+}
+
+/// Password-capable keyboard modal for Wi-Fi authentication.
+/// SECURITY: Never logs characters, length, or the entered password.
+fn run_password_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, ssid: &str) -> Option<String> {
+    let title = format!(" Password: {} ", ssid);
+    let mut text = String::new();
+    let mut mode = KeyboardMode::Lower;
+    let mut layout = ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+    fb.refresh_region(layout.panel, WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+
+    loop {
+        if stop_requested() {
+            return None;
+        }
+        if !wait_for_input(touch.raw_fd(), 500) {
+            continue;
+        }
+        let Ok(Some(ev)) = touch.poll_touch() else {
+            continue;
+        };
+        let act = ui.hit_keyboard(&layout, ev.x as i32, ev.y as i32);
+        match act {
+            KeyAction::Char(ch) => {
+                if text.chars().count() < 64 {
+                    text.push(ch);
+                    layout =
+                        ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                    fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+                }
+            }
+            KeyAction::Space => {
+                if text.chars().count() < 64 {
+                    text.push(' ');
+                    layout =
+                        ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                    fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+                }
+            }
+            KeyAction::Del => {
+                if text.pop().is_some() {
+                    layout =
+                        ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                    fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+                }
+            }
+            KeyAction::Clear => {
+                if !text.is_empty() {
+                    text.clear();
+                    layout =
+                        ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                    fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+                }
+            }
+            KeyAction::ToggleShift => {
+                mode = match mode {
+                    KeyboardMode::Lower => KeyboardMode::Upper,
+                    KeyboardMode::Upper => KeyboardMode::Lower,
+                    KeyboardMode::Symbols => KeyboardMode::Upper,
+                };
+                layout = ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+            }
+            KeyAction::ToggleSymbols => {
+                mode = match mode {
+                    KeyboardMode::Symbols => KeyboardMode::Lower,
+                    KeyboardMode::Lower | KeyboardMode::Upper => KeyboardMode::Symbols,
+                };
+                layout = ui.draw_keyboard_modal(&mut fb.buf, fb.stride, &title, &text, mode, true);
+                fb.refresh_region(layout.panel, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+            }
+            KeyAction::Cancel => return None,
+            KeyAction::Ok => return Some(text),
             KeyAction::None => {}
+        }
+    }
+}
+
+enum WifiOpResult {
+    Toggle(bool, Result<(), String>),
+    Scan(Result<Vec<WifiNetwork>, String>),
+    Connect(String, Result<(), String>),
+}
+
+fn spawn_wifi_scan() -> Receiver<WifiOpResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = wifi::scan_networks();
+        let _ = tx.send(WifiOpResult::Scan(res));
+    });
+    rx
+}
+
+fn spawn_wifi_toggle(on: bool) -> Receiver<WifiOpResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = wifi::set_enabled(on);
+        let _ = tx.send(WifiOpResult::Toggle(on, res));
+    });
+    rx
+}
+
+fn spawn_wifi_connect_saved(ssid: String, id: u32) -> Receiver<WifiOpResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = wifi::connect_saved(id);
+        let _ = tx.send(WifiOpResult::Connect(ssid, res));
+    });
+    rx
+}
+
+fn spawn_wifi_connect_new(ssid: String, password: Option<String>) -> Receiver<WifiOpResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = wifi::connect_new(&ssid, password.as_deref());
+        let _ = tx.send(WifiOpResult::Connect(ssid, res));
+    });
+    rx
+}
+
+/// Returns `true` if user chose Quit (exit app), `false` to return to Settings Menu.
+fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
+    let mut wifi_status = wifi::get_status();
+    let mut networks: Vec<WifiNetwork> = Vec::new();
+    let mut scroll: usize = 0;
+    let mut status = read_sys_status();
+    let mut toast: Option<(String, Instant)> = None;
+    let mut op_rx: Option<Receiver<WifiOpResult>> = None;
+
+    if wifi_status.enabled {
+        op_rx = Some(spawn_wifi_scan());
+        toast = Some((
+            "Scanning Wi-Fi...".to_string(),
+            Instant::now() + Duration::from_secs(15),
+        ));
+    }
+
+    let mut layout = ui.draw_wifi_screen(
+        &mut fb.buf,
+        fb.stride,
+        &wifi_status,
+        &networks,
+        scroll,
+        &status,
+    );
+    if let Some((ref msg, _)) = toast {
+        ui.draw_toast(&mut fb.buf, fb.stride, msg);
+    }
+    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+
+    loop {
+        if stop_requested() {
+            return true;
+        }
+
+        let poll_ms = if op_rx.is_some() { 100 } else { 500 };
+        let has_touch = wait_for_input(touch.raw_fd(), poll_ms);
+
+        let mut redraw = false;
+
+        if toast
+            .as_ref()
+            .map(|(_, expires)| Instant::now() >= *expires)
+            .unwrap_or(false)
+        {
+            toast = None;
+            redraw = true;
+        }
+
+        let op_res = op_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = op_res {
+            op_rx = None;
+            match res {
+                WifiOpResult::Toggle(on, outcome) => {
+                    wifi_status = wifi::get_status();
+                    status = read_sys_status();
+                    match outcome {
+                        Ok(()) => {
+                            eprintln!("[kr] wifi set_enabled({}) ok", on);
+                            if on {
+                                op_rx = Some(spawn_wifi_scan());
+                                toast = Some((
+                                    "Scanning Wi-Fi...".to_string(),
+                                    Instant::now() + Duration::from_secs(15),
+                                ));
+                            } else {
+                                networks.clear();
+                                scroll = 0;
+                                toast = None;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[kr] wifi toggle failed: {}", e);
+                            toast = Some((
+                                format!("Wi-Fi error: {}", e),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                    }
+                    redraw = true;
+                }
+                WifiOpResult::Scan(outcome) => {
+                    wifi_status = wifi::get_status();
+                    status = read_sys_status();
+                    match outcome {
+                        Ok(list) => {
+                            eprintln!("[kr] wifi scan: {} networks", list.len());
+                            networks = list;
+                            scroll = 0;
+                            toast = None;
+                        }
+                        Err(e) => {
+                            eprintln!("[kr] wifi scan failed: {}", e);
+                            toast = Some((
+                                format!("Scan failed: {}", e),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                    }
+                    redraw = true;
+                }
+                WifiOpResult::Connect(ssid, outcome) => {
+                    wifi_status = wifi::get_status();
+                    status = read_sys_status();
+                    match outcome {
+                        Ok(()) => {
+                            eprintln!("[kr] wifi connected to {}", ssid);
+                            for n in &mut networks {
+                                n.active = n.ssid == ssid;
+                            }
+                            toast = Some((
+                                format!("Connected to {}", ssid),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                        Err(e) => {
+                            eprintln!("[kr] wifi connect failed ({}): {}", ssid, e);
+                            toast = Some((
+                                format!("Connect failed: {}", e),
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                        }
+                    }
+                    redraw = true;
+                }
+            }
+        }
+
+        if redraw {
+            layout = ui.draw_wifi_screen(
+                &mut fb.buf,
+                fb.stride,
+                &wifi_status,
+                &networks,
+                scroll,
+                &status,
+            );
+            if let Some((ref msg, _)) = toast {
+                ui.draw_toast(&mut fb.buf, fb.stride, msg);
+            }
+            fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+        }
+
+        if !has_touch {
+            continue;
+        }
+        let Ok(Some(ev)) = touch.poll_touch() else {
+            continue;
+        };
+
+        let dx = ev.x as i32 - ev.start_x as i32;
+        let dy = ev.y as i32 - ev.start_y as i32;
+        if dy.abs() >= SWIPE_THRESHOLD && dy.abs() > dx.abs() {
+            let old_scroll = scroll;
+            if dy < 0 {
+                if scroll + WIFI_VISIBLE_ROWS < networks.len() {
+                    scroll = (scroll + WIFI_VISIBLE_ROWS)
+                        .min(networks.len().saturating_sub(WIFI_VISIBLE_ROWS));
+                }
+            } else {
+                scroll = scroll.saturating_sub(WIFI_VISIBLE_ROWS);
+            }
+            if scroll != old_scroll {
+                layout = ui.draw_wifi_screen(
+                    &mut fb.buf,
+                    fb.stride,
+                    &wifi_status,
+                    &networks,
+                    scroll,
+                    &status,
+                );
+                fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+            }
+            continue;
+        }
+
+        let act = ui.hit_wifi_screen(&layout, ev.x as i32, ev.y as i32);
+        eprintln!("[kr] wifi tap x={} y={} -> {:?}", ev.x, ev.y, act);
+
+        match act {
+            WifiAction::Quit => return true,
+            WifiAction::Back => return false,
+            WifiAction::ToggleWifi => {
+                if op_rx.is_none() {
+                    let target = !wifi_status.enabled;
+                    op_rx = Some(spawn_wifi_toggle(target));
+                    toast = Some((
+                        if target {
+                            "Enabling Wi-Fi...".to_string()
+                        } else {
+                            "Disabling Wi-Fi...".to_string()
+                        },
+                        Instant::now() + Duration::from_secs(15),
+                    ));
+                    layout = ui.draw_wifi_screen(
+                        &mut fb.buf,
+                        fb.stride,
+                        &wifi_status,
+                        &networks,
+                        scroll,
+                        &status,
+                    );
+                    if let Some((ref msg, _)) = toast {
+                        ui.draw_toast(&mut fb.buf, fb.stride, msg);
+                    }
+                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                }
+            }
+            WifiAction::Scan => {
+                if op_rx.is_none() {
+                    if !wifi_status.enabled {
+                        toast = Some((
+                            "Enable Wi-Fi first".to_string(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    } else {
+                        op_rx = Some(spawn_wifi_scan());
+                        toast = Some((
+                            "Scanning Wi-Fi...".to_string(),
+                            Instant::now() + Duration::from_secs(15),
+                        ));
+                    }
+                    layout = ui.draw_wifi_screen(
+                        &mut fb.buf,
+                        fb.stride,
+                        &wifi_status,
+                        &networks,
+                        scroll,
+                        &status,
+                    );
+                    if let Some((ref msg, _)) = toast {
+                        ui.draw_toast(&mut fb.buf, fb.stride, msg);
+                    }
+                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                }
+            }
+            WifiAction::ScrollUp => {
+                let new_scroll = scroll.saturating_sub(WIFI_VISIBLE_ROWS);
+                if new_scroll != scroll {
+                    scroll = new_scroll;
+                    layout = ui.draw_wifi_screen(
+                        &mut fb.buf,
+                        fb.stride,
+                        &wifi_status,
+                        &networks,
+                        scroll,
+                        &status,
+                    );
+                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                }
+            }
+            WifiAction::ScrollDown => {
+                if scroll + WIFI_VISIBLE_ROWS < networks.len() {
+                    scroll = (scroll + WIFI_VISIBLE_ROWS)
+                        .min(networks.len().saturating_sub(WIFI_VISIBLE_ROWS));
+                    layout = ui.draw_wifi_screen(
+                        &mut fb.buf,
+                        fb.stride,
+                        &wifi_status,
+                        &networks,
+                        scroll,
+                        &status,
+                    );
+                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                }
+            }
+            WifiAction::Select(idx) => {
+                if op_rx.is_none() {
+                    if let Some(net) = networks.get(idx).cloned() {
+                        if net.active {
+                            toast = Some((
+                                format!("Connected: {}", net.ssid),
+                                Instant::now() + Duration::from_secs(2),
+                            ));
+                        } else if let Some(saved_id) = net.saved_id {
+                            eprintln!("[kr] wifi connecting saved network {}", net.ssid);
+                            toast = Some((
+                                format!("Connecting to {}...", net.ssid),
+                                Instant::now() + Duration::from_secs(20),
+                            ));
+                            op_rx = Some(spawn_wifi_connect_saved(net.ssid, saved_id));
+                        } else if !net.secured {
+                            eprintln!("[kr] wifi connecting open network {}", net.ssid);
+                            toast = Some((
+                                format!("Connecting to {}...", net.ssid),
+                                Instant::now() + Duration::from_secs(20),
+                            ));
+                            op_rx = Some(spawn_wifi_connect_new(net.ssid, None));
+                        } else if let Some(password) =
+                            run_password_modal(fb, touch, ui, &net.ssid)
+                        {
+                            eprintln!("[kr] wifi connecting secured network {}", net.ssid);
+                            toast = Some((
+                                format!("Connecting to {}...", net.ssid),
+                                Instant::now() + Duration::from_secs(20),
+                            ));
+                            op_rx = Some(spawn_wifi_connect_new(net.ssid, Some(password)));
+                        }
+                        layout = ui.draw_wifi_screen(
+                            &mut fb.buf,
+                            fb.stride,
+                            &wifi_status,
+                            &networks,
+                            scroll,
+                            &status,
+                        );
+                        if let Some((ref msg, _)) = toast {
+                            ui.draw_toast(&mut fb.buf, fb.stride, msg);
+                        }
+                        fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                    }
+                }
+            }
+            WifiAction::None => {}
         }
     }
 }
@@ -1616,17 +2080,20 @@ fn run_settings_menu(
     toast: &mut Option<(String, Instant)>,
 ) -> bool {
     let mut status = read_sys_status();
+    let mut wifi_enabled = wifi::get_status().enabled;
     let mut layout = ui.draw_menu(
         &mut fb.buf,
         fb.stride,
         settings.auto_download,
         settings.night_mode,
+        wifi_enabled,
+        settings.tz_offset_mins,
         &status,
     );
     if let Some((ref msg, _)) = toast {
         ui.draw_toast(&mut fb.buf, fb.stride, msg);
     }
-    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
 
     loop {
         if stop_requested() {
@@ -1659,6 +2126,8 @@ fn run_settings_menu(
                         fb.stride,
                         settings.auto_download,
                         settings.night_mode,
+                        wifi_enabled,
+                        settings.tz_offset_mins,
                         &status,
                     );
                     ui.draw_toast(&mut fb.buf, fb.stride, &msg);
@@ -1699,12 +2168,14 @@ fn run_settings_menu(
                 fb.stride,
                 settings.auto_download,
                 settings.night_mode,
+                wifi_enabled,
+                settings.tz_offset_mins,
                 &status,
             );
             if let Some((ref msg, _)) = toast {
                 ui.draw_toast(&mut fb.buf, fb.stride, msg);
             }
-            fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+            fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
         }
 
         if !has_touch {
@@ -1727,6 +2198,8 @@ fn run_settings_menu(
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    wifi_enabled,
+                    settings.tz_offset_mins,
                     &status,
                 );
                 fb.refresh_region(layout.auto_dl_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
@@ -1740,9 +2213,118 @@ fn run_settings_menu(
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    wifi_enabled,
+                    settings.tz_offset_mins,
                     &status,
                 );
                 fb.refresh_region(layout.night_mode_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+            }
+            MenuAction::ToggleWifi => {
+                let target = !wifi_enabled;
+                match wifi::set_enabled(target) {
+                    Ok(()) => {
+                        wifi_enabled = target;
+                        status = read_sys_status();
+                        eprintln!("[kr] settings wifi_enabled={}", wifi_enabled);
+                        layout = ui.draw_menu(
+                            &mut fb.buf,
+                            fb.stride,
+                            settings.auto_download,
+                            settings.night_mode,
+                            wifi_enabled,
+                            settings.tz_offset_mins,
+                            &status,
+                        );
+                        fb.refresh_region(
+                            Rect::new(0, 0, ui.width, ui.top_h),
+                            WAVEFORM_MODE_DU,
+                            UPDATE_MODE_PARTIAL,
+                        );
+                        fb.refresh_region(
+                            layout.wifi_toggle_btn,
+                            WAVEFORM_MODE_DU,
+                            UPDATE_MODE_PARTIAL,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[kr] settings wifi toggle failed: {}", e);
+                        *toast = Some((
+                            format!("Wi-Fi error: {}", e),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                        layout = ui.draw_menu(
+                            &mut fb.buf,
+                            fb.stride,
+                            settings.auto_download,
+                            settings.night_mode,
+                            wifi_enabled,
+                            settings.tz_offset_mins,
+                            &status,
+                        );
+                        if let Some((ref msg, _)) = toast {
+                            ui.draw_toast(&mut fb.buf, fb.stride, msg);
+                        }
+                        fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+                    }
+                }
+            }
+            MenuAction::OpenWifi => {
+                eprintln!("[kr] settings open wifi");
+                if run_wifi_screen(fb, touch, ui) {
+                    return true;
+                }
+                wifi_enabled = wifi::get_status().enabled;
+                status = read_sys_status();
+                layout = ui.draw_menu(
+                    &mut fb.buf,
+                    fb.stride,
+                    settings.auto_download,
+                    settings.night_mode,
+                    wifi_enabled,
+                    settings.tz_offset_mins,
+                    &status,
+                );
+                fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
+            }
+            MenuAction::TzDec | MenuAction::TzInc | MenuAction::TzReset => {
+                settings.tz_offset_mins = match act {
+                    MenuAction::TzDec => {
+                        Some((settings.tz_offset_mins.unwrap_or(0) - 60).clamp(-720, 840))
+                    }
+                    MenuAction::TzInc => {
+                        Some((settings.tz_offset_mins.unwrap_or(0) + 60).clamp(-720, 840))
+                    }
+                    MenuAction::TzReset => None,
+                    _ => settings.tz_offset_mins,
+                };
+                set_tz_offset_mins(settings.tz_offset_mins);
+                library::save_settings(settings);
+                eprintln!(
+                    "[kr] settings tz_offset={}",
+                    format_tz_offset(settings.tz_offset_mins)
+                );
+                status = read_sys_status();
+                layout = ui.draw_menu(
+                    &mut fb.buf,
+                    fb.stride,
+                    settings.auto_download,
+                    settings.night_mode,
+                    wifi_enabled,
+                    settings.tz_offset_mins,
+                    &status,
+                );
+                let tz_row_rect = Rect::new(
+                    layout.tz_dec_btn.x,
+                    layout.tz_dec_btn.y,
+                    (layout.tz_inc_btn.x + layout.tz_inc_btn.w) - layout.tz_dec_btn.x,
+                    layout.tz_dec_btn.h,
+                );
+                fb.refresh_region(
+                    Rect::new(0, 0, ui.width, ui.top_h),
+                    WAVEFORM_MODE_DU,
+                    UPDATE_MODE_PARTIAL,
+                );
+                fb.refresh_region(tz_row_rect, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
             }
             MenuAction::CheckUpdate => {
                 if ota_rx.is_none() {
@@ -1760,12 +2342,14 @@ fn run_settings_menu(
                         fb.stride,
                         settings.auto_download,
                         settings.night_mode,
+                        wifi_enabled,
+                        settings.tz_offset_mins,
                         &status,
                     );
                     if let Some((ref msg, _)) = toast {
                         ui.draw_toast(&mut fb.buf, fb.stride, msg);
                     }
-                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+                    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
                 }
             }
             MenuAction::OpenSurprise => {
@@ -1779,9 +2363,11 @@ fn run_settings_menu(
                             fb.stride,
                             settings.auto_download,
                             settings.night_mode,
+                            wifi_enabled,
+                            settings.tz_offset_mins,
                             &status,
                         );
-                        fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+                        fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
                     }
                 }
             }
