@@ -1,0 +1,21 @@
+[package]
+name = "kindle-reader"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mupdf = "0.8.0"
+fontdue = "0.9.5"
+evdev = "0.13.2"
+libc = "0.2"
+ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+serde_json = "1.0"
+png = "0.17"
+jpeg-decoder = "0.3"
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

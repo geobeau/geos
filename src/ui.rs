@@ -1,0 +1,2118 @@
+use std::fs;
+
+use crate::font::Font;
+use crate::library::Book;
+
+pub const COLOR_BLACK: u8 = 0x00;
+pub const COLOR_WHITE: u8 = 0xFF;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && px >= self.x
+            && px < self.x + self.w
+            && py >= self.y
+            && py < self.y + self.h
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SysStatus {
+    pub time: String,
+    pub wifi: bool,
+    pub battery: u8,
+}
+
+pub fn read_sys_status() -> SysStatus {
+    let wifi = fs::read_to_string("/sys/class/net/wlan0/operstate")
+        .map(|s| s.trim() == "up")
+        .unwrap_or(false);
+
+    let battery = fs::read_to_string("/sys/class/power_supply/bd71827_bat/capacity")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(100)
+        .min(100);
+
+    let time = read_local_hhmm();
+
+    SysStatus {
+        time,
+        wifi,
+        battery,
+    }
+}
+
+fn read_local_hhmm() -> String {
+    unsafe {
+        let mut now: libc::time_t = 0;
+        libc::time(&mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    String::from("--:--")
+}
+
+pub fn fill_rect(buf: &mut [u8], stride: usize, r: Rect, color: u8) {
+    if stride == 0 || r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let buf_h = (buf.len() / stride) as i32;
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = (r.x + r.w).min(stride as i32);
+    let y1 = (r.y + r.h).min(buf_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let start = y as usize * stride + x0 as usize;
+        if start + span <= buf.len() {
+            buf[start..start + span].fill(color);
+        }
+    }
+}
+
+/// Draws a 2px-thick rectangular outline matching `0x280844`.
+pub fn draw_rect(buf: &mut [u8], stride: usize, r: Rect, color: u8) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let t = 2;
+    fill_rect(buf, stride, Rect::new(r.x, r.y, r.w, t), color);
+    fill_rect(buf, stride, Rect::new(r.x, r.y + r.h - t, r.w, t), color);
+    fill_rect(buf, stride, Rect::new(r.x, r.y, t, r.h), color);
+    fill_rect(buf, stride, Rect::new(r.x + r.w - t, r.y, t, r.h), color);
+}
+
+/// Draws a 2px-tall dashed horizontal line (e.g. Anki card divider: dash=14, step=24).
+pub fn draw_dashed_hline(
+    buf: &mut [u8],
+    stride: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    dash: i32,
+    step: i32,
+    color: u8,
+) {
+    if w <= 0 || dash <= 0 || step <= 0 {
+        return;
+    }
+    let mut cx = x;
+    let x_end = x + w;
+    while cx < x_end {
+        let dw = dash.min(x_end - cx);
+        fill_rect(buf, stride, Rect::new(cx, y, dw, 2), color);
+        cx += step;
+    }
+}
+
+/// Draws the Kindle status-bar battery icon (`0x2872ec`).
+pub fn draw_battery(
+    buf: &mut [u8],
+    stride: usize,
+    font_small: &mut Font,
+    x: i32,
+    cy: i32,
+    w: i32,
+    h: i32,
+    pct: u8,
+    bg: u8,
+    fg: u8,
+) {
+    let pct = pct.min(100);
+    let y = cy - h / 2;
+    let body = Rect::new(x, y, w, h);
+
+    if pct < 15 {
+        // Low-battery warning: solid fill with inverted digits.
+        fill_rect(buf, stride, body, fg);
+    } else {
+        draw_rect(buf, stride, body, fg);
+    }
+
+    // Round off 2x2 outer corners with `bg`.
+    fill_rect(buf, stride, Rect::new(x, y, 2, 2), bg);
+    fill_rect(buf, stride, Rect::new(x + w - 2, y, 2, 2), bg);
+    fill_rect(buf, stride, Rect::new(x, y + h - 2, 2, 2), bg);
+    fill_rect(buf, stride, Rect::new(x + w - 2, y + h - 2, 2, 2), bg);
+
+    // Positive terminal nub on the right side (5px wide).
+    let nub_h = (h / 2).max(8);
+    let nub_y = cy - nub_h / 2;
+    fill_rect(buf, stride, Rect::new(x + w, nub_y, 5, nub_h), fg);
+
+    // Percentage label centered inside battery body.
+    let label = format!("{}", pct);
+    let tw = label.chars().count() as i32 * font_small.char_w;
+    let tx = x + (w - tw) / 2;
+    let ty = cy - font_small.line_h / 2;
+    let text_color = if pct < 15 { bg } else { fg };
+    font_small.draw_text(buf, stride, tx, ty, &label, text_color);
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values, appending `"..."` if cut.
+pub fn truncate_text(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Word-wraps `s` into at most `max_lines` lines of width `max_chars`.
+/// Ellipsizes the final line if remaining text does not fit.
+pub fn wrap_text(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_chars == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.is_empty() {
+        return lines;
+    }
+
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut idx = 0usize;
+
+    while idx < words.len() {
+        let word = words[idx];
+        let wlen = word.chars().count();
+
+        if cur.is_empty() {
+            if wlen <= max_chars {
+                cur.push_str(word);
+                cur_len = wlen;
+                idx += 1;
+            } else {
+                // Break long word cleanly.
+                let chunk: String = word.chars().take(max_chars).collect();
+                lines.push(chunk);
+                if lines.len() == max_lines {
+                    if let Some(last) = lines.last_mut() {
+                        *last = truncate_text(&format!("{}...", last), max_chars);
+                    }
+                    return lines;
+                }
+                let rest: String = word.chars().skip(max_chars).collect();
+                cur = rest;
+                cur_len = cur.chars().count();
+                idx += 1;
+                while cur_len > max_chars {
+                    let chunk: String = cur.chars().take(max_chars).collect();
+                    lines.push(chunk);
+                    if lines.len() == max_lines {
+                        if let Some(last) = lines.last_mut() {
+                            *last = truncate_text(&format!("{}...", last), max_chars);
+                        }
+                        return lines;
+                    }
+                    cur = cur.chars().skip(max_chars).collect();
+                    cur_len = cur.chars().count();
+                }
+            }
+        } else if cur_len + 1 + wlen <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_len += 1 + wlen;
+            idx += 1;
+        } else {
+            if lines.len() + 1 == max_lines {
+                let remaining = words[idx..].join(" ");
+                let combined = format!("{} {}", cur, remaining);
+                lines.push(truncate_text(&combined, max_chars));
+                return lines;
+            }
+            lines.push(cur);
+            cur = String::new();
+            cur_len = 0;
+        }
+    }
+
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryAction {
+    Select(usize),
+    Open,
+    Sync,
+    Search,
+    ClearSearch,
+    Menu,
+    Quit,
+    ScrollUp,
+    ScrollDown,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    ToggleAutoDownload,
+    CheckUpdate,
+    OpenSurprise,
+    Back,
+    Quit,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Char(char),
+    Del,
+    Space,
+    Clear,
+    Cancel,
+    Ok,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderAction {
+    Prev,
+    Next,
+    Menu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderMenuAction {
+    Library,
+    ToggleNight,
+    FontDec,
+    FontInc,
+    LumDec,
+    LumInc,
+    JumpTo,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextSizeAction {
+    Dec,
+    Inc,
+    Ok,
+    Set(f32),
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncDialogAction {
+    Jump,
+    Stay,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuLayout {
+    pub auto_dl_row: Rect,
+    pub update_btn: Rect,
+    pub surprise_btn: Rect,
+    pub back_btn: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KeyboardLayout {
+    pub panel: Rect,
+    pub keys: Vec<(Rect, char)>,
+    pub del_btn: Rect,
+    pub space_btn: Rect,
+    pub clear_btn: Rect,
+    pub cancel_btn: Rect,
+    pub ok_btn: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JumpBarLayout {
+    pub panel: Rect,
+    pub track: Rect,
+    pub total: i32,
+}
+
+pub struct Ui {
+    pub font: Font,
+    pub font_small: Font,
+    pub font_big: Font,
+    pub width: i32,
+    pub height: i32,
+    pub margin: i32,
+    pub top_h: i32,
+    pub box_top: i32,
+    pub list_inner_top: i32,
+    pub list_bottom: i32,
+    pub list_w: i32,
+    pub left_w: i32,
+    pub right_w: i32,
+    pub preview_bottom: i32,
+    pub actions_box: Rect,
+    pub char_w: i32,
+    pub line_h: i32,
+    pub row_gap: i32,
+    pub max_chars: usize,
+    pub remote_icon: char,
+    pub quit_btn: Rect,
+    pub cover_box: Rect,
+    pub open_btn: Rect,
+    pub sync_btn: Rect,
+    pub search_btn: Rect,
+    pub menu_btn: Rect,
+    pub scroll_up_btn: Rect,
+    pub scroll_dn_btn: Rect,
+    pub search_clear_btn: Rect,
+    pub row_rects: Vec<(Rect, usize)>,
+}
+
+impl Ui {
+    /// Initializes exact layout geometry matching `0x275b08..0x275f68`.
+    pub fn new(width: i32, height: i32) -> Self {
+        let font = Font::new(34.0);
+        let font_small = Font::new(24.0);
+        let font_big = Font::new(48.0);
+
+        let char_w = font.char_w;
+        let line_h = font.line_h;
+        let half_lh = line_h / 2;
+
+        let remote_icon = if font.has_glyph('\u{2193}') {
+            '\u{2193}'
+        } else {
+            '*'
+        };
+
+        let margin = 8;
+        let right_w = (width * 46) / 100; // 493 at W=1072
+        let left_w = width - right_w; // 579
+        let right_x = left_w + 8; // 587
+        let act_w = (right_w - 56) / 3; // 145
+        let action_btn_y = height - 112; // 1336
+
+        let r0 = action_btn_y - half_lh; // 1316
+        let actions_h = height - r0; // 132
+        let actions_y = r0 - 8; // 1308
+        let r0_b = actions_y - half_lh; // 1288
+        let preview_bottom = r0_b - 8; // 1280
+
+        let list_w = (width * 48) / 100; // 514
+        let max_chars = (((list_w - 48) / char_w) - 3).max(1) as usize; // 19
+
+        let top_h = line_h + 16; // 56
+        let box_top = top_h + half_lh + 6; // 82
+        let list_inner_top = box_top + half_lh + 6; // 108
+        let list_bottom = height - 8; // 1440
+
+        let cover_y = box_top + half_lh + 12; // 114
+        let cover_w = right_w - 24; // 469 (inner 449)
+        let cover_h = ((preview_bottom - box_top) * 40) / 100; // 479 (inner 459)
+        let cover_box = Rect::new(left_w + 4, cover_y, cover_w, cover_h);
+
+        let quit_x = width - 3 * char_w - 32; // 977
+        let quit_btn = Rect::new(quit_x, 0, width - quit_x, top_h); // (977, 0, 95, 56)
+
+        let open_btn = Rect::new(right_x, r0_b - 112, right_w - 32, 92); // (587, 1176, 461, 92)
+
+        let sync_btn = Rect::new(right_x, action_btn_y, act_w, 92); // (587, 1336, 145, 92)
+        let search_btn = Rect::new(right_x + act_w + 12, action_btn_y, act_w, 92); // (744, 1336, 145, 92)
+        let menu_btn = Rect::new(left_w - 8 + 2 * act_w + 40, action_btn_y, act_w, 92); // (901, 1336, 145, 92)
+
+        let scroll_x = list_w + 8; // 522
+        let scroll_w = (left_w - 8) - scroll_x - 16; // 33
+        let scroll_up_btn = Rect::new(scroll_x, box_top, scroll_w, 72); // (522, 82, 33, 72)
+        let scroll_dn_btn = Rect::new(scroll_x, height - 80, scroll_w, 72); // (522, 1368, 33, 72)
+
+        let actions_box = Rect::new(left_w - 8, actions_y, right_w, actions_h); // (571, 1308, 493, 132)
+
+        Self {
+            font,
+            font_small,
+            font_big,
+            width,
+            height,
+            margin,
+            top_h,
+            box_top,
+            list_inner_top,
+            list_bottom,
+            list_w,
+            left_w,
+            right_w,
+            preview_bottom,
+            actions_box,
+            char_w,
+            line_h,
+            row_gap: 4,
+            max_chars,
+            remote_icon,
+            quit_btn,
+            cover_box,
+            open_btn,
+            sync_btn,
+            search_btn,
+            menu_btn,
+            scroll_up_btn,
+            scroll_dn_btn,
+            search_clear_btn: Rect::default(),
+            row_rects: Vec::new(),
+        }
+    }
+
+    /// Inner cover thumbnail dimensions (`449x459` at 1072x1448).
+    pub fn cover_size(&self) -> (usize, usize) {
+        (
+            (self.cover_box.w - 20).max(1) as usize,
+            (self.cover_box.h - 20).max(1) as usize,
+        )
+    }
+
+    pub fn draw_status_bar(&mut self, buf: &mut [u8], stride: usize, status: &SysStatus) {
+        self.draw_status_bar_with_msg(buf, stride, status, None);
+    }
+
+    /// Draws the double-ruled top status bar (`0x283f44..0x284ec8`):
+    /// `"GeOS v1.0.4"`, `HH:MM`, `"[WiFi]"` / `"[No WiFi]"`, optional sync msg, battery icon, `"[X]"`.
+    pub fn draw_status_bar_with_msg(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        status: &SysStatus,
+        sync_msg: Option<&str>,
+    ) {
+        let cy = self.top_h / 2;
+        // Double 2px white horizontal rule across screen width.
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, cy - 3, self.width, 2),
+            COLOR_WHITE,
+        );
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, cy + 1, self.width, 2),
+            COLOR_WHITE,
+        );
+
+        enum Pill<'a> {
+            Text(String),
+            Battery,
+            Ref(&'a str),
+        }
+
+        let wifi_label = if status.wifi { "[WiFi]" } else { "[No WiFi]" };
+        let version_pill = format!("GeOS v{}", env!("CARGO_PKG_VERSION"));
+        let mut pills: Vec<Pill<'_>> = vec![
+            Pill::Text(version_pill),
+            Pill::Ref(status.time.as_str()),
+            Pill::Ref(wifi_label),
+        ];
+        if let Some(msg) = sync_msg {
+            if !msg.is_empty() {
+                pills.push(Pill::Ref(msg));
+            }
+        }
+        pills.push(Pill::Battery);
+        pills.push(Pill::Ref("[X]"));
+
+        let batt_w = (7 * self.char_w) / 2; // 73
+        let batt_total_w = batt_w + 5; // +5px nub = 78
+        let batt_h = (8 * self.line_h) / 10; // 32
+
+        let widths: Vec<i32> = pills
+            .iter()
+            .map(|p| match p {
+                Pill::Text(s) => s.chars().count() as i32 * self.char_w,
+                Pill::Ref(s) => s.chars().count() as i32 * self.char_w,
+                Pill::Battery => batt_total_w,
+            })
+            .collect();
+
+        let total_w: i32 = widths.iter().sum();
+        let pad_x = 24;
+        let inner_w = (self.width - 2 * pad_x).max(0);
+        let gaps = (pills.len().saturating_sub(1)) as i32;
+        let gap = if gaps > 0 {
+            ((inner_w - total_w) / gaps).max(12)
+        } else {
+            0
+        };
+
+        let ty = (self.top_h - self.line_h) / 2;
+        let mut x = pad_x;
+
+        for (i, pill) in pills.iter().enumerate() {
+            let pw = widths[i];
+            // Right-align the final "[X]" pill inside `quit_btn`.
+            let px = if i + 1 == pills.len() {
+                self.width - pw - pad_x
+            } else {
+                x
+            };
+            // Clear the double rule behind each pill with 8px horizontal padding.
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(px - 8, ty, pw + 16, self.line_h),
+                COLOR_BLACK,
+            );
+            match pill {
+                Pill::Text(s) => {
+                    self.font.draw_text(buf, stride, px, ty, s, COLOR_WHITE);
+                }
+                Pill::Ref(s) => {
+                    self.font.draw_text(buf, stride, px, ty, s, COLOR_WHITE);
+                }
+                Pill::Battery => {
+                    draw_battery(
+                        buf,
+                        stride,
+                        &mut self.font_small,
+                        px,
+                        cy,
+                        batt_w,
+                        batt_h,
+                        status.battery,
+                        COLOR_BLACK,
+                        COLOR_WHITE,
+                    );
+                }
+            }
+            x = px + pw + gap;
+        }
+    }
+
+    /// Draws a bordered box with a title inlaid across the top border (`0x283c64`).
+    pub fn draw_box(&mut self, buf: &mut [u8], stride: usize, r: Rect, title: &str) {
+        draw_rect(buf, stride, r, COLOR_WHITE);
+        if !title.is_empty() {
+            let tx = r.x + self.char_w;
+            let tw = title.chars().count() as i32 * self.char_w;
+            let ty = r.y - self.line_h / 2 + 1;
+            fill_rect(buf, stride, Rect::new(tx, r.y, tw, 2), COLOR_BLACK);
+            self.font.draw_text(buf, stride, tx, ty, title, COLOR_WHITE);
+        }
+    }
+
+    /// Draws a bordered button with centered label.
+    pub fn draw_button(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        r: Rect,
+        label: &str,
+        inverted: bool,
+    ) {
+        let (bg, fg) = if inverted {
+            (COLOR_WHITE, COLOR_BLACK)
+        } else {
+            (COLOR_BLACK, COLOR_WHITE)
+        };
+        fill_rect(buf, stride, r, bg);
+        draw_rect(buf, stride, r, COLOR_WHITE);
+        let tw = label.chars().count() as i32 * self.char_w;
+        let tx = r.x + (r.w - tw) / 2;
+        let ty = r.y + (r.h - self.line_h) / 2;
+        self.font.draw_text(buf, stride, tx, ty, label, fg);
+    }
+
+    /// Draws the TUI 20-segment progress bar `[████░░]  42%` (`0x281ff8`).
+    pub fn draw_progress_bar(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        x: i32,
+        y: i32,
+        pct: u8,
+        color: u8,
+    ) {
+        let pct = pct.min(100);
+        self.font.draw_text(buf, stride, x, y, "[", color);
+
+        let bar_x = x + self.char_w;
+        let bar_w = 100;
+        let bar_y0 = y + 6;
+        let bar_y1 = y + self.line_h - 6;
+        let bar_h = (bar_y1 - bar_y0).max(2);
+
+        let segs = ((pct as i32 * 20 + 50) / 100).clamp(0, 20);
+        let fill_w = segs * 5;
+        if fill_w > 0 {
+            fill_rect(buf, stride, Rect::new(bar_x, bar_y0, fill_w, bar_h), color);
+        }
+
+        // Unfilled portion: light dotted/dithered pattern matching `0x2821ec..0x2822f8`.
+        if fill_w < bar_w && stride > 0 {
+            let buf_h = (buf.len() / stride) as i32;
+            let ux0 = (bar_x + fill_w).max(0);
+            let ux1 = (bar_x + bar_w).min(stride as i32);
+            for py in bar_y0.max(0)..bar_y1.min(buf_h) {
+                if (py - bar_y0) % 4 != 0 {
+                    continue;
+                }
+                let row = py as usize * stride;
+                let mut px = ux0 + if ((py - bar_y0) / 4) % 2 == 0 { 1 } else { 3 };
+                while px < ux1 {
+                    let idx = row + px as usize;
+                    if idx < buf.len() {
+                        buf[idx] = color;
+                    }
+                    px += 4;
+                }
+            }
+        }
+
+        let tail = format!("] {:>3}%", pct);
+        self.font
+            .draw_text(buf, stride, bar_x + bar_w, y, &tail, color);
+    }
+
+    /// Draws the vertical scrollbar track, thumb, and up/down triangle arrows (`0x287940`).
+    pub fn draw_scrollbar(
+        &self,
+        buf: &mut [u8],
+        stride: usize,
+        x: i32,
+        y_top: i32,
+        y_bot: i32,
+        total: usize,
+        visible: usize,
+        scroll: usize,
+    ) {
+        let track_x = x + 7;
+        let track_w = 18;
+        let span = y_bot - y_top;
+        if span < 90 {
+            return;
+        }
+
+        // Up arrow triangle inside top 32px
+        for dy in 0..14 {
+            let w = ((dy * 18) / 14).max(2);
+            let ax = track_x + (track_w - w) / 2;
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(ax, y_top + 10 + dy, w, 1),
+                COLOR_WHITE,
+            );
+        }
+
+        // Down arrow triangle inside bottom 32px
+        for dy in 0..14 {
+            let w = (((13 - dy) * 18) / 14).max(2);
+            let ax = track_x + (track_w - w) / 2;
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(ax, y_bot - 24 + dy, w, 1),
+                COLOR_WHITE,
+            );
+        }
+
+        // Outer track box between arrows
+        let track_r = Rect::new(track_x, y_top + 36, track_w, span - 72);
+        draw_rect(buf, stride, track_r, COLOR_WHITE);
+
+        let inner_h = (span - 80).max(16);
+        let tot = total.max(1) as i32;
+        let vis = visible.max(1).min(total.max(1)) as i32;
+        let thumb_h = ((vis * inner_h) / tot).clamp(16, inner_h);
+        let max_scroll = total.saturating_sub(visible);
+        let thumb_y = if max_scroll > 0 {
+            y_top + 40 + ((inner_h - thumb_h) * scroll.min(max_scroll) as i32) / max_scroll as i32
+        } else {
+            y_top + 40
+        };
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(x + 12, thumb_y, 10, thumb_h),
+            COLOR_WHITE,
+        );
+    }
+
+    fn book_row_lines(&self, book: &Book) -> (Vec<String>, Option<String>) {
+        let title_lines = wrap_text(&book.title, self.max_chars, 2);
+        let author_line = if !book.author.is_empty() {
+            wrap_text(&book.author, self.max_chars, 1)
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        (title_lines, author_line)
+    }
+
+    fn book_row_height(&self, book: &Book) -> i32 {
+        let (title_lines, author_line) = self.book_row_lines(book);
+        let t_count = title_lines.len().max(1) as i32;
+        let a_h = if author_line.is_some() {
+            self.font_small.line_h
+        } else {
+            0
+        };
+        // Title lines + optional author + progress/remote line + vertical padding + row_gap
+        t_count * self.line_h + a_h + self.line_h + 12 + self.row_gap
+    }
+
+    fn list_avail_height(&self, search_active: bool) -> i32 {
+        let base = self.list_bottom - self.list_inner_top - 6;
+        if search_active {
+            base - self.line_h - 12
+        } else {
+            base
+        }
+    }
+
+    pub fn max_scroll(&self, books: &[Book], filtered: &[usize], search_active: bool) -> usize {
+        if filtered.is_empty() {
+            return 0;
+        }
+        let avail = self.list_avail_height(search_active);
+        let mut h = 0i32;
+        let mut idx = filtered.len();
+        while idx > 0 {
+            let rh = self.book_row_height(&books[filtered[idx - 1]]);
+            if h > 0 && h - self.row_gap + rh > avail {
+                break;
+            }
+            h += rh;
+            idx -= 1;
+        }
+        idx
+    }
+
+    pub fn page_down_scroll(
+        &self,
+        books: &[Book],
+        filtered: &[usize],
+        scroll: usize,
+        search_active: bool,
+    ) -> usize {
+        if filtered.is_empty() {
+            return 0;
+        }
+        let avail = self.list_avail_height(search_active);
+        let mut h = 0i32;
+        let mut count = 0usize;
+        for &bi in &filtered[scroll.min(filtered.len())..] {
+            let rh = self.book_row_height(&books[bi]);
+            if count > 0 && h - self.row_gap + rh > avail {
+                break;
+            }
+            h += rh;
+            count += 1;
+        }
+        let step = count.max(1);
+        let max_s = self.max_scroll(books, filtered, search_active);
+        (scroll + step).min(max_s)
+    }
+
+    pub fn page_up_scroll(
+        &self,
+        books: &[Book],
+        filtered: &[usize],
+        scroll: usize,
+        search_active: bool,
+    ) -> usize {
+        if scroll == 0 || filtered.is_empty() {
+            return 0;
+        }
+        let avail = self.list_avail_height(search_active);
+        let mut h = 0i32;
+        let mut idx = scroll.min(filtered.len());
+        while idx > 0 {
+            let rh = self.book_row_height(&books[filtered[idx - 1]]);
+            if idx < scroll && h - self.row_gap + rh > avail {
+                break;
+            }
+            h += rh;
+            idx -= 1;
+        }
+        idx
+    }
+
+    /// Renders the complete Library screen (`0x282340..0x283c64`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_library(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        books: &[Book],
+        filtered: &[usize],
+        selected: usize,
+        scroll: usize,
+        search: &str,
+        cover: Option<&[u8]>,
+        status: &SysStatus,
+        dl_status: Option<u8>,
+        sync_msg: Option<&str>,
+    ) {
+        buf.fill(COLOR_BLACK);
+        self.row_rects.clear();
+        self.search_clear_btn = Rect::default();
+
+        self.draw_status_bar_with_msg(buf, stride, status, sync_msg);
+
+        let search_active = !search.is_empty();
+        let list_title = if search_active {
+            format!(" Library ({}/{} Books) ", filtered.len(), books.len())
+        } else {
+            format!(" Library ({} Books) ", books.len())
+        };
+        let left_box = Rect::new(
+            self.margin,
+            self.box_top,
+            self.list_w,
+            self.list_bottom - self.box_top,
+        );
+        self.draw_box(buf, stride, left_box, &list_title);
+
+        let avail = self.list_avail_height(search_active);
+        let row_x = self.margin + 8;
+        let row_w = self.list_w - 16;
+        let mut cur_y = self.list_inner_top;
+        let mut visible_count = 0usize;
+
+        if filtered.is_empty() {
+            let msg = if search_active {
+                "No match"
+            } else {
+                "No books"
+            };
+            self.font
+                .draw_text(buf, stride, row_x + 8, cur_y, msg, COLOR_WHITE);
+        } else {
+            let start = scroll.min(filtered.len());
+            for (vis_offset, &book_idx) in filtered[start..].iter().enumerate() {
+                let list_pos = start + vis_offset;
+                let book = &books[book_idx];
+                let (title_lines, author_line) = self.book_row_lines(book);
+                let rh = self.book_row_height(book);
+                let draw_h = rh - self.row_gap;
+
+                if visible_count > 0 && (cur_y - self.list_inner_top) + draw_h > avail {
+                    break;
+                }
+
+                let is_sel = list_pos == selected;
+                let row_rect = Rect::new(row_x, cur_y, row_w, draw_h);
+                if is_sel {
+                    fill_rect(buf, stride, row_rect, COLOR_WHITE);
+                }
+                let fg = if is_sel { COLOR_BLACK } else { COLOR_WHITE };
+
+                let is_remote_only = book.remote.is_some();
+                let prefix_ch = if is_remote_only {
+                    self.remote_icon
+                } else {
+                    ' '
+                };
+                let mut ty = cur_y + 4;
+                for (li, line) in title_lines.iter().enumerate() {
+                    let text = if li == 0 {
+                        format!("{} {}", prefix_ch, line)
+                    } else {
+                        format!("  {}", line)
+                    };
+                    self.font.draw_text(buf, stride, row_x + 4, ty, &text, fg);
+                    ty += self.line_h;
+                }
+                if let Some(ref author) = author_line {
+                    let atext = format!("  {}", author);
+                    self.font_small
+                        .draw_text(buf, stride, row_x + 4, ty, &atext, fg);
+                    ty += self.font_small.line_h;
+                }
+
+                if is_remote_only {
+                    let sz_mb = book
+                        .remote
+                        .as_ref()
+                        .map(|r| r.size as f64 / (1024.0 * 1024.0))
+                        .unwrap_or(0.0);
+                    let meta = format!("  {} {:.1} MB", book.format.to_uppercase(), sz_mb);
+                    self.font.draw_text(buf, stride, row_x + 4, ty, &meta, fg);
+                } else {
+                    self.draw_progress_bar(
+                        buf,
+                        stride,
+                        row_x + 4 + self.char_w,
+                        ty,
+                        book.percent,
+                        fg,
+                    );
+                }
+
+                self.row_rects.push((row_rect, list_pos));
+                cur_y += rh;
+                visible_count += 1;
+            }
+        }
+
+        if search_active {
+            let sb_y = self.list_bottom - self.line_h - 10;
+            let sb_rect = Rect::new(row_x, sb_y, row_w, self.line_h + 6);
+            self.search_clear_btn = sb_rect;
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(row_x, sb_y - 4, row_w, 2),
+                COLOR_WHITE,
+            );
+            let max_q = ((row_w / self.char_w) - 12).max(1) as usize;
+            let q_trunc = truncate_text(search, max_q);
+            let label = format!(" Search: {} [X]", q_trunc);
+            self.font
+                .draw_text(buf, stride, row_x + 4, sb_y + 2, &label, COLOR_WHITE);
+        }
+
+        // Scrollbar strip between left list box and right preview pane
+        self.draw_scrollbar(
+            buf,
+            stride,
+            self.scroll_up_btn.x,
+            self.box_top,
+            self.list_bottom,
+            filtered.len(),
+            visible_count.max(1),
+            scroll,
+        );
+
+        // Right Pane: Book Preview box
+        let preview_box = Rect::new(
+            self.left_w - 8,
+            self.box_top,
+            self.right_w,
+            self.preview_bottom - self.box_top,
+        );
+        self.draw_box(buf, stride, preview_box, " Book Preview ");
+
+        // Cover frame
+        draw_rect(buf, stride, self.cover_box, COLOR_WHITE);
+        let (cw, ch) = self.cover_size();
+        if let Some(raw) = cover {
+            if raw.len() == cw * ch {
+                let ox = (self.cover_box.x + 10) as usize;
+                let oy = (self.cover_box.y + 10) as usize;
+                for row in 0..ch {
+                    let dst = (oy + row) * stride + ox;
+                    let src = row * cw;
+                    if dst + cw <= buf.len() {
+                        buf[dst..dst + cw].copy_from_slice(&raw[src..src + cw]);
+                    }
+                }
+            } else {
+                self.draw_no_cover(buf, stride);
+            }
+        } else {
+            self.draw_no_cover(buf, stride);
+        }
+
+        // Selected book metadata inside Book Preview box
+        let sel_book = filtered.get(selected).and_then(|&idx| books.get(idx));
+
+        if let Some(book) = sel_book {
+            let mx = self.left_w + 8;
+            let mut my = self.cover_box.y + self.cover_box.h + 16;
+            let meta_max_y = self.open_btn.y - 12;
+            let meta_cols = ((self.right_w - 32) / self.char_w).max(1) as usize;
+            let val_cols = meta_cols.saturating_sub(10).max(4);
+
+            // Title
+            let t_lines = wrap_text(&book.title, val_cols, 3);
+            for (i, line) in t_lines.iter().enumerate() {
+                if my + self.line_h > meta_max_y {
+                    break;
+                }
+                if i == 0 {
+                    self.font
+                        .draw_text(buf, stride, mx, my, "Title:", COLOR_WHITE);
+                }
+                self.font
+                    .draw_text(buf, stride, mx + 10 * self.char_w, my, line, COLOR_WHITE);
+                my += self.line_h;
+            }
+
+            // Author
+            if !book.author.is_empty() && my + self.line_h <= meta_max_y {
+                let a_lines = wrap_text(&book.author, val_cols, 2);
+                for (i, line) in a_lines.iter().enumerate() {
+                    if my + self.line_h > meta_max_y {
+                        break;
+                    }
+                    if i == 0 {
+                        self.font
+                            .draw_text(buf, stride, mx, my, "Author:", COLOR_WHITE);
+                    }
+                    self.font
+                        .draw_text(buf, stride, mx + 10 * self.char_w, my, line, COLOR_WHITE);
+                    my += self.line_h;
+                }
+            }
+
+            // Format
+            if my + self.line_h <= meta_max_y {
+                self.font
+                    .draw_text(buf, stride, mx, my, "Format:", COLOR_WHITE);
+                let fmt_upper = book.format.to_uppercase();
+                self.font.draw_text(
+                    buf,
+                    stride,
+                    mx + 10 * self.char_w,
+                    my,
+                    &fmt_upper,
+                    COLOR_WHITE,
+                );
+                my += self.line_h;
+            }
+
+            // Size (for remote books) or Pages
+            if my + self.line_h <= meta_max_y {
+                if let Some(ref rem) = book.remote {
+                    let sz_mb = rem.size as f64 / (1024.0 * 1024.0);
+                    let sz_str = format!("{:.1} MB", sz_mb);
+                    self.font
+                        .draw_text(buf, stride, mx, my, "Size:", COLOR_WHITE);
+                    self.font.draw_text(
+                        buf,
+                        stride,
+                        mx + 10 * self.char_w,
+                        my,
+                        &sz_str,
+                        COLOR_WHITE,
+                    );
+                    my += self.line_h;
+                }
+            }
+
+            // Progress
+            if my + self.line_h <= meta_max_y {
+                self.font
+                    .draw_text(buf, stride, mx, my, "Progress:", COLOR_WHITE);
+                self.draw_progress_bar(
+                    buf,
+                    stride,
+                    mx + 10 * self.char_w,
+                    my,
+                    book.percent,
+                    COLOR_WHITE,
+                );
+            }
+
+            // Primary Open / Download button (`0x284ec8`)
+            self.draw_open_button(buf, stride, book, dl_status);
+        } else {
+            draw_rect(buf, stride, self.open_btn, COLOR_WHITE);
+        }
+
+        // Right Bottom: Actions box + 3 buttons (`Sync`, `Search`, `Menu`)
+        self.draw_box(buf, stride, self.actions_box, " Actions ");
+        self.draw_button(buf, stride, self.sync_btn, "Sync", false);
+        self.draw_button(buf, stride, self.search_btn, "Search", false);
+        self.draw_button(buf, stride, self.menu_btn, "Menu", false);
+    }
+
+    fn draw_no_cover(&mut self, buf: &mut [u8], stride: usize) {
+        let label = "no cover";
+        let tw = label.chars().count() as i32 * self.char_w;
+        let tx = self.cover_box.x + (self.cover_box.w - tw) / 2;
+        let ty = self.cover_box.y + (self.cover_box.h - self.line_h) / 2;
+        self.font.draw_text(buf, stride, tx, ty, label, COLOR_WHITE);
+    }
+
+    fn draw_open_button(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        book: &Book,
+        dl_status: Option<u8>,
+    ) {
+        fill_rect(buf, stride, self.open_btn, COLOR_BLACK);
+        draw_rect(buf, stride, self.open_btn, COLOR_WHITE);
+
+        if let Some(pct) = dl_status {
+            let pct = pct.min(100);
+            let bar_x = self.open_btn.x + 14;
+            let bar_w = (self.open_btn.w - 5 * self.char_w - 28).max(40);
+            let bar_h = self.line_h - 4;
+            let bar_y = self.open_btn.y + (self.open_btn.h - bar_h) / 2;
+            draw_rect(
+                buf,
+                stride,
+                Rect::new(bar_x, bar_y, bar_w, bar_h),
+                COLOR_WHITE,
+            );
+            let fill_w = ((bar_w - 8) * pct as i32) / 100;
+            if fill_w > 0 {
+                fill_rect(
+                    buf,
+                    stride,
+                    Rect::new(bar_x + 4, bar_y + 4, fill_w, bar_h - 8),
+                    COLOR_WHITE,
+                );
+            }
+            let txt = format!("{:>3}%", pct);
+            let tx = bar_x + bar_w + 10;
+            let ty = self.open_btn.y + (self.open_btn.h - self.line_h) / 2;
+            self.font.draw_text(buf, stride, tx, ty, &txt, COLOR_WHITE);
+        } else {
+            let label = if book.remote.is_some() {
+                "Download"
+            } else {
+                "Open"
+            };
+            let tw = label.chars().count() as i32 * self.char_w;
+            let tx = self.open_btn.x + (self.open_btn.w - tw) / 2;
+            let ty = self.open_btn.y + (self.open_btn.h - self.line_h) / 2;
+            self.font.draw_text(buf, stride, tx, ty, label, COLOR_WHITE);
+        }
+    }
+
+    pub fn hit_library(&self, x: i32, y: i32) -> LibraryAction {
+        if self.quit_btn.contains(x, y) {
+            return LibraryAction::Quit;
+        }
+        if self.open_btn.contains(x, y) || self.cover_box.contains(x, y) {
+            return LibraryAction::Open;
+        }
+        if self.sync_btn.contains(x, y) {
+            return LibraryAction::Sync;
+        }
+        if self.search_btn.contains(x, y) {
+            return LibraryAction::Search;
+        }
+        if self.menu_btn.contains(x, y) {
+            return LibraryAction::Menu;
+        }
+        if self.scroll_up_btn.contains(x, y) {
+            return LibraryAction::ScrollUp;
+        }
+        if self.scroll_dn_btn.contains(x, y) {
+            return LibraryAction::ScrollDown;
+        }
+        if self.search_clear_btn.contains(x, y) {
+            return LibraryAction::ClearSearch;
+        }
+        for &(r, idx) in &self.row_rects {
+            if r.contains(x, y) {
+                return LibraryAction::Select(idx);
+            }
+        }
+        LibraryAction::None
+    }
+
+    /// Computes hitboxes for the Library Menu / Settings screen (`0x280ffc` + OTA Update button).
+    pub fn menu_layout(&self) -> MenuLayout {
+        let box_x = 24;
+        let box_w = self.width - 48;
+        let btn_x = box_x + 16;
+        let btn_w = box_w - 32;
+        let btn_h = 92;
+
+        // Section 1: BookOrbit (`y = 92..256`)
+        let auto_dl_row = Rect::new(btn_x, 134, btn_w, btn_h);
+        // Section 2: System / OTA Update (`y = 288..452`)
+        let update_btn = Rect::new(btn_x, 330, btn_w, btn_h);
+        // Section 3: Beta / Surprise (`y = 484..648`)
+        let surprise_btn = Rect::new(btn_x, 526, btn_w, btn_h);
+        // Bottom Back button
+        let back_btn = Rect::new(box_x, self.height - 116, box_w, btn_h);
+
+        MenuLayout {
+            auto_dl_row,
+            update_btn,
+            surprise_btn,
+            back_btn,
+        }
+    }
+
+    /// Renders the Settings / Menu screen (`0x280ffc..0x281c10` + `" System "` OTA `"Update GeOS"` button).
+    pub fn draw_menu(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        auto_download: bool,
+        status: &SysStatus,
+    ) -> MenuLayout {
+        buf.fill(COLOR_BLACK);
+
+        // Top double-ruled bar with " Menu " on left and "[X]" on right.
+        let cy = self.top_h / 2;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, cy - 3, self.width, 2),
+            COLOR_WHITE,
+        );
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, cy + 1, self.width, 2),
+            COLOR_WHITE,
+        );
+
+        let ty = (self.top_h - self.line_h) / 2;
+        let title = " Menu ";
+        let tw = title.chars().count() as i32 * self.char_w;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(16, ty, tw + 16, self.line_h),
+            COLOR_BLACK,
+        );
+        self.font.draw_text(buf, stride, 24, ty, title, COLOR_WHITE);
+
+        // Status pills (WiFi + Battery + [X]) on right side of menu top bar
+        let quit_txt = "[X]";
+        let qw = quit_txt.chars().count() as i32 * self.char_w;
+        let qx = self.width - qw - 24;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(qx - 8, ty, qw + 16, self.line_h),
+            COLOR_BLACK,
+        );
+        self.font
+            .draw_text(buf, stride, qx, ty, quit_txt, COLOR_WHITE);
+
+        let batt_w = (7 * self.char_w) / 2;
+        let batt_h = (8 * self.line_h) / 10;
+        let bx = qx - batt_w - 36;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(bx - 8, ty, batt_w + 21, self.line_h),
+            COLOR_BLACK,
+        );
+        draw_battery(
+            buf,
+            stride,
+            &mut self.font_small,
+            bx,
+            cy,
+            batt_w,
+            batt_h,
+            status.battery,
+            COLOR_BLACK,
+            COLOR_WHITE,
+        );
+
+        let layout = self.menu_layout();
+        let box_x = 24;
+        let box_w = self.width - 48;
+
+        // Section 1: BookOrbit
+        let bo_box = Rect::new(box_x, 92, box_w, 164);
+        self.draw_box(buf, stride, bo_box, " BookOrbit ");
+        draw_rect(buf, stride, layout.auto_dl_row, COLOR_WHITE);
+
+        let toggle_str = if auto_download { "[ON]" } else { "[OFF]" };
+        let toggle_w = toggle_str.chars().count() as i32 * self.char_w;
+        let toggle_x = layout.auto_dl_row.x + layout.auto_dl_row.w - toggle_w - 20;
+        let toggle_y = layout.auto_dl_row.y + (layout.auto_dl_row.h - self.line_h) / 2;
+        self.font
+            .draw_text(buf, stride, toggle_x, toggle_y, toggle_str, COLOR_WHITE);
+
+        let label_max_cols = ((toggle_x - layout.auto_dl_row.x - 32) / self.char_w).max(8) as usize;
+        let dl_lines = wrap_text(
+            "Automatically download newly added books",
+            label_max_cols,
+            2,
+        );
+        let block_h = dl_lines.len() as i32 * self.line_h;
+        let mut ly = layout.auto_dl_row.y + (layout.auto_dl_row.h - block_h) / 2;
+        for line in &dl_lines {
+            self.font.draw_text(
+                buf,
+                stride,
+                layout.auto_dl_row.x + 20,
+                ly,
+                line,
+                COLOR_WHITE,
+            );
+            ly += self.line_h;
+        }
+
+        // Section 2: System (OTA Update button)
+        let sys_box = Rect::new(box_x, 288, box_w, 164);
+        self.draw_box(buf, stride, sys_box, " System ");
+        draw_rect(buf, stride, layout.update_btn, COLOR_WHITE);
+        let uy = layout.update_btn.y + (layout.update_btn.h - self.line_h) / 2;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.update_btn.x + 20,
+            uy,
+            "Update GeOS",
+            COLOR_WHITE,
+        );
+        let ver_badge = format!("v{} >", env!("CARGO_PKG_VERSION"));
+        let vw = ver_badge.chars().count() as i32 * self.char_w;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.update_btn.x + layout.update_btn.w - vw - 20,
+            uy,
+            &ver_badge,
+            COLOR_WHITE,
+        );
+
+        // Section 3: Beta (Anki flashcard launcher)
+        let beta_box = Rect::new(box_x, 484, box_w, 164);
+        self.draw_box(buf, stride, beta_box, " Beta ");
+        draw_rect(buf, stride, layout.surprise_btn, COLOR_WHITE);
+        let sy = layout.surprise_btn.y + (layout.surprise_btn.h - self.line_h) / 2;
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.surprise_btn.x + 20,
+            sy,
+            "Open surprise",
+            COLOR_WHITE,
+        );
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.surprise_btn.x + layout.surprise_btn.w - self.char_w - 20,
+            sy,
+            ">",
+            COLOR_WHITE,
+        );
+
+        // Bottom Back button
+        self.draw_button(buf, stride, layout.back_btn, "Back", false);
+
+        layout
+    }
+
+    pub fn hit_menu(&self, layout: &MenuLayout, x: i32, y: i32) -> MenuAction {
+        if self.quit_btn.contains(x, y) {
+            return MenuAction::Quit;
+        }
+        if layout.auto_dl_row.contains(x, y) {
+            return MenuAction::ToggleAutoDownload;
+        }
+        if layout.update_btn.contains(x, y) {
+            return MenuAction::CheckUpdate;
+        }
+        if layout.surprise_btn.contains(x, y) {
+            return MenuAction::OpenSurprise;
+        }
+        if layout.back_btn.contains(x, y) {
+            return MenuAction::Back;
+        }
+        MenuAction::None
+    }
+
+    /// Renders the on-screen QWERTY search keyboard modal (`0x278d08..0x279ec0`).
+    pub fn draw_keyboard(&mut self, buf: &mut [u8], stride: usize, query: &str) -> KeyboardLayout {
+        let panel_w = self.width - 16; // 1056
+        let panel_h = self.line_h * 2 + 560; // 640
+        let panel_x = 8;
+        let panel_y = (self.height - panel_h) / 2;
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        fill_rect(buf, stride, panel, COLOR_BLACK);
+        draw_rect(buf, stride, panel, COLOR_WHITE);
+        draw_rect(
+            buf,
+            stride,
+            Rect::new(panel_x + 6, panel_y + 6, panel_w - 12, panel_h - 12),
+            COLOR_WHITE,
+        );
+
+        // Title + Query input line
+        let title_y = panel_y + 24;
+        self.font
+            .draw_text(buf, stride, 36, title_y, "Search", COLOR_WHITE);
+
+        let input_y = title_y + self.line_h + 10;
+        let input_rect = Rect::new(36, input_y, panel_w - 56, self.line_h + 16);
+        draw_rect(buf, stride, input_rect, COLOR_WHITE);
+        let max_q = ((input_rect.w - 24) / self.char_w).max(1) as usize;
+        let q_show = format!("{}_", truncate_text(query, max_q.saturating_sub(1)));
+        self.font.draw_text(
+            buf,
+            stride,
+            input_rect.x + 12,
+            input_rect.y + 8,
+            &q_show,
+            COLOR_WHITE,
+        );
+
+        // 4 QWERTY rows: key size 94x90, stride 100 (`0x278e70..0x279300`)
+        let rows = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+        let key_w = 94;
+        let key_h = 90;
+        let key_step_x = 100;
+        let key_step_y = 98;
+        let mut keys = Vec::new();
+        let start_y = input_rect.y + input_rect.h + 18;
+
+        for (ri, row_str) in rows.iter().enumerate() {
+            let count = row_str.len() as i32;
+            let row_total_w = (count - 1) * key_step_x + key_w;
+            let rx0 = panel_x + (panel_w - row_total_w) / 2;
+            let ry = start_y + ri as i32 * key_step_y;
+            for (ci, ch) in row_str.chars().enumerate() {
+                let kr = Rect::new(rx0 + ci as i32 * key_step_x, ry, key_w, key_h);
+                draw_rect(buf, stride, kr, COLOR_WHITE);
+                let mut sbuf = [0u8; 4];
+                let s = ch.encode_utf8(&mut sbuf);
+                let tx = kr.x + (kr.w - self.char_w) / 2;
+                let ty = kr.y + (kr.h - self.line_h) / 2;
+                self.font.draw_text(buf, stride, tx, ty, s, COLOR_WHITE);
+                keys.push((kr, ch));
+            }
+        }
+
+        // Bottom control row: Del, Space, Clear, Cancel, OK
+        let by = start_y + 4 * key_step_y;
+        let bh = 90;
+        let gap = 10;
+        let bx0 = 36;
+        let bw_total = panel_w - 56; // 1000
+        let w_del = 150;
+        let w_space = 270;
+        let w_clear = 180;
+        let w_cancel = 200;
+        let w_ok = bw_total - (w_del + w_space + w_clear + w_cancel + 4 * gap);
+
+        let del_btn = Rect::new(bx0, by, w_del, bh);
+        let space_btn = Rect::new(del_btn.x + del_btn.w + gap, by, w_space, bh);
+        let clear_btn = Rect::new(space_btn.x + space_btn.w + gap, by, w_clear, bh);
+        let cancel_btn = Rect::new(clear_btn.x + clear_btn.w + gap, by, w_cancel, bh);
+        let ok_btn = Rect::new(cancel_btn.x + cancel_btn.w + gap, by, w_ok, bh);
+
+        self.draw_button(buf, stride, del_btn, "Del", false);
+        self.draw_button(buf, stride, space_btn, "Space", false);
+        self.draw_button(buf, stride, clear_btn, "Clear", false);
+        self.draw_button(buf, stride, cancel_btn, "Cancel", false);
+        self.draw_button(buf, stride, ok_btn, "OK", false);
+
+        KeyboardLayout {
+            panel,
+            keys,
+            del_btn,
+            space_btn,
+            clear_btn,
+            cancel_btn,
+            ok_btn,
+        }
+    }
+
+    pub fn hit_keyboard(&self, layout: &KeyboardLayout, x: i32, y: i32) -> KeyAction {
+        for &(r, ch) in &layout.keys {
+            if r.contains(x, y) {
+                return KeyAction::Char(ch);
+            }
+        }
+        if layout.del_btn.contains(x, y) {
+            return KeyAction::Del;
+        }
+        if layout.space_btn.contains(x, y) {
+            return KeyAction::Space;
+        }
+        if layout.clear_btn.contains(x, y) {
+            return KeyAction::Clear;
+        }
+        if layout.cancel_btn.contains(x, y) {
+            return KeyAction::Cancel;
+        }
+        if layout.ok_btn.contains(x, y) {
+            return KeyAction::Ok;
+        }
+        KeyAction::None
+    }
+
+    /// Renders a centered double-bordered modal toast message (`0x2974c4`).
+    pub fn draw_toast(&mut self, buf: &mut [u8], stride: usize, msg: &str) -> Rect {
+        let lines = wrap_text(msg, 28, 2);
+        let box_w = 28 * self.char_w + 56;
+        let box_h = (lines.len().max(1) as i32) * self.line_h + 56;
+        let bx = (self.width - box_w) / 2;
+        let by = (self.height - box_h) / 2;
+        let r = Rect::new(bx, by, box_w, box_h);
+
+        fill_rect(buf, stride, r, COLOR_BLACK);
+        draw_rect(buf, stride, r, COLOR_WHITE);
+        draw_rect(
+            buf,
+            stride,
+            Rect::new(bx + 6, by + 6, box_w - 12, box_h - 12),
+            COLOR_WHITE,
+        );
+
+        let mut ty = by + 28;
+        for line in &lines {
+            let tw = line.chars().count() as i32 * self.char_w;
+            let tx = bx + (box_w - tw) / 2;
+            self.font.draw_text(buf, stride, tx, ty, line, COLOR_WHITE);
+            ty += self.line_h;
+        }
+        r
+    }
+}
+
+pub struct ReaderUi {
+    pub font: Font,
+    pub font_small: Font,
+    pub width: i32,
+    pub height: i32,
+    pub bar_h: i32,
+    pub page_h: i32,
+    pub menu_y0: i32,
+    pub menu_y1: i32,
+    pub btn_close: Rect,
+    pub btn_night: Rect,
+    pub btn_font_dec: Rect,
+    pub btn_font_inc: Rect,
+    pub btn_lum_dec: Rect,
+    pub btn_lum_inc: Rect,
+    pub btn_jump: Rect,
+    pub btn_size_dec: Rect,
+    pub btn_size_inc: Rect,
+    pub btn_size_ok: Rect,
+    pub size_slider_track: Rect,
+    pub btn_sync_jump: Rect,
+    pub btn_sync_stay: Rect,
+}
+
+impl ReaderUi {
+    /// Initializes exact reader layout geometry matching `0x2a9b20..0x2a9cf8`.
+    pub fn new(width: i32, height: i32) -> Self {
+        let font = Font::new(34.0);
+        let font_small = Font::new(24.0);
+
+        let line_h = font.line_h; // 40
+        let bar_h = line_h + 16; // 56
+        let page_h = height - bar_h; // 1392
+        let btn_h = (line_h + 12).max(92); // 92
+
+        let y_row1 = bar_h; // 56
+        let y_row2 = line_h + btn_h + 24; // 156
+        let menu_y0 = bar_h; // 56
+        let menu_y1 = line_h + 2 * btn_h + 32; // 256
+
+        // Row 1: 4 buttons (width = (W - 68) / 4 = 251, gap = 12, margin = 16)
+        let w4 = (width - 68) / 4; // 251
+        let btn_close = Rect::new(16, y_row1, w4, btn_h); // (16, 56, 251, 92)
+        let btn_night = Rect::new(28 + w4, y_row1, w4, btn_h); // (279, 56, 251, 92)
+        let btn_font_dec = Rect::new(16 + 2 * (w4 + 12), y_row1, w4, btn_h); // (542, 56, 251, 92)
+        let btn_font_inc = Rect::new(52 + 3 * w4, y_row1, w4, btn_h); // (805, 56, 251, 92)
+
+        // Row 2: 3 buttons (width = (W - 56) / 3 = 338, gap = 12, margin = 16)
+        let w3 = (width - 56) / 3; // 338
+        let btn_lum_dec = Rect::new(16, y_row2, w3, btn_h); // (16, 156, 338, 92)
+        let btn_lum_inc = Rect::new(28 + w3, y_row2, w3, btn_h); // (366, 156, 338, 92)
+        let btn_jump = Rect::new(40 + 2 * w3, y_row2, w3, btn_h); // (716, 156, 338, 92)
+
+        Self {
+            font,
+            font_small,
+            width,
+            height,
+            bar_h,
+            page_h,
+            menu_y0,
+            menu_y1,
+            btn_close,
+            btn_night,
+            btn_font_dec,
+            btn_font_inc,
+            btn_lum_dec,
+            btn_lum_inc,
+            btn_jump,
+            btn_size_dec: Rect::default(),
+            btn_size_inc: Rect::default(),
+            btn_size_ok: Rect::default(),
+            size_slider_track: Rect::default(),
+            btn_sync_jump: Rect::default(),
+            btn_sync_stay: Rect::default(),
+        }
+    }
+
+    fn colors(night: bool) -> (u8, u8) {
+        if night {
+            (COLOR_BLACK, COLOR_WHITE)
+        } else {
+            (COLOR_WHITE, COLOR_BLACK)
+        }
+    }
+
+    /// Draws the reader top status bar (`0x280080..0x2806bc`):
+    /// double horizontal rule, `[HH:MM]` left, `[p. X/Y · N%]` centered, battery icon right.
+    pub fn draw_top_bar(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        page: Option<(i32, i32)>,
+        pct: u8,
+        status: &SysStatus,
+        night: bool,
+    ) {
+        let (bg, fg) = Self::colors(night);
+        fill_rect(buf, stride, Rect::new(0, 0, self.width, self.bar_h), bg);
+
+        let cy = self.bar_h / 2;
+        fill_rect(buf, stride, Rect::new(0, cy - 3, self.width, 2), fg);
+        fill_rect(buf, stride, Rect::new(0, cy + 1, self.width, 2), fg);
+
+        let ty = (self.bar_h - self.font.line_h) / 2;
+        let sep = if self.font.has_glyph('\u{00B7}') {
+            '\u{00B7}'
+        } else {
+            '-'
+        };
+
+        // Left pill: [HH:MM]
+        let left_pill = format!("[{}]", status.time);
+        self.draw_pill(buf, stride, 24, ty, &left_pill, bg, fg);
+
+        // Center pill: [p. X/Y · N%] or [p. ?/? · N%]
+        let center_pill = match page {
+            Some((cur, total)) => format!("[p. {}/{} {} {}%]", cur, total, sep, pct),
+            None => format!("[p. ?/? {} {}%]", sep, pct),
+        };
+        let cw = center_pill.chars().count() as i32 * self.font.char_w;
+        let cx = (self.width - cw) / 2;
+        self.draw_pill(buf, stride, cx, ty, &center_pill, bg, fg);
+
+        // Right pill: battery icon
+        let batt_w = (7 * self.font.char_w) / 2;
+        let batt_h = (8 * self.font.line_h) / 10;
+        let bx = self.width - batt_w - 29;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(bx - 8, ty, self.width - 16 - (bx - 8), self.font.line_h),
+            bg,
+        );
+        draw_battery(
+            buf,
+            stride,
+            &mut self.font_small,
+            bx,
+            cy,
+            batt_w,
+            batt_h,
+            status.battery,
+            bg,
+            fg,
+        );
+    }
+
+    fn draw_pill(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        x: i32,
+        y: i32,
+        text: &str,
+        bg: u8,
+        fg: u8,
+    ) {
+        let tw = text.chars().count() as i32 * self.font.char_w;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new((x - 8).max(0), y, tw + 16, self.font.line_h),
+            bg,
+        );
+        self.font.draw_text(buf, stride, x, y, text, fg);
+    }
+
+    /// Draws the 2-row, 7-button reader menu overlay (`0x2af9e4..0x2afe10`).
+    pub fn draw_menu(&mut self, buf: &mut [u8], stride: usize, night: bool) {
+        let (bg, fg) = Self::colors(night);
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, self.menu_y0, self.width, self.menu_y1 - self.menu_y0),
+            bg,
+        );
+        // 2px bottom divider line at y = menu_y1 - 4 .. menu_y1 - 2
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(0, self.menu_y1 - 4, self.width, 2),
+            fg,
+        );
+
+        let night_label = if night { "Light" } else { "Night" };
+        let buttons = [
+            (self.btn_close, "Close book"),
+            (self.btn_night, night_label),
+            (self.btn_font_dec, "A-"),
+            (self.btn_font_inc, "A+"),
+            (self.btn_lum_dec, "Lum-"),
+            (self.btn_lum_inc, "Lum+"),
+            (self.btn_jump, "Jump to"),
+        ];
+
+        for (r, label) in buttons {
+            draw_rect(buf, stride, r, fg);
+            let tw = label.chars().count() as i32 * self.font.char_w;
+            let tx = r.x + (r.w - tw) / 2;
+            let ty = r.y + (r.h - self.font.line_h) / 2;
+            self.font.draw_text(buf, stride, tx, ty, label, fg);
+        }
+    }
+
+    pub fn hit_menu(&self, x: i32, y: i32) -> ReaderMenuAction {
+        if self.btn_close.contains(x, y) {
+            return ReaderMenuAction::Library;
+        }
+        if self.btn_night.contains(x, y) {
+            return ReaderMenuAction::ToggleNight;
+        }
+        if self.btn_font_dec.contains(x, y) {
+            return ReaderMenuAction::FontDec;
+        }
+        if self.btn_font_inc.contains(x, y) {
+            return ReaderMenuAction::FontInc;
+        }
+        if self.btn_lum_dec.contains(x, y) {
+            return ReaderMenuAction::LumDec;
+        }
+        if self.btn_lum_inc.contains(x, y) {
+            return ReaderMenuAction::LumInc;
+        }
+        if self.btn_jump.contains(x, y) {
+            return ReaderMenuAction::JumpTo;
+        }
+        ReaderMenuAction::Dismiss
+    }
+
+    /// Maps a tap `(x, y)` on the open book page to Prev / Menu / Next (`0x2ac4e4..0x2ac520`).
+    pub fn hit_reader(&self, x: i32, y: i32) -> ReaderAction {
+        let top_zone = (self.height * 12) / 100; // 173 at H=1448
+        if y < top_zone {
+            return ReaderAction::Menu;
+        }
+        let left_third = self.width / 3; // 357
+        let right_third = (2 * self.width) / 3; // 714
+        if x < left_third {
+            ReaderAction::Prev
+        } else if x < right_third {
+            ReaderAction::Menu
+        } else {
+            ReaderAction::Next
+        }
+    }
+
+    /// Draws the centered text-size slider dialog (`0x273228..0x273b00`).
+    pub fn draw_text_size_dialog(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        font_size: f32,
+        applying: bool,
+        night: bool,
+    ) -> Rect {
+        let (bg, fg) = Self::colors(night);
+        let box_w = self.width - 160; // 912
+        let box_h = self.font_small.line_h + 2 * self.font.line_h + 238; // 347
+        let bx = 80;
+        let by = (self.height - box_h) / 2;
+        let dialog = Rect::new(bx, by, box_w, box_h);
+
+        fill_rect(buf, stride, dialog, bg);
+        draw_rect(buf, stride, dialog, fg);
+        draw_rect(
+            buf,
+            stride,
+            Rect::new(bx + 6, by + 6, box_w - 12, box_h - 12),
+            fg,
+        );
+
+        let title = if applying {
+            format!("Applying {:.0} pt", font_size)
+        } else {
+            String::from("Text size")
+        };
+        let title_y = by + 28;
+        self.font.draw_text(buf, stride, 108, title_y, &title, fg);
+
+        // Slider track at x = 132..width-132 (width 808)
+        let track_x = 132;
+        let track_w = self.width - 264;
+        let slider_base_y = title_y + 2 * self.font.line_h;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(track_x, slider_base_y + 39, track_w, 2),
+            fg,
+        );
+        self.size_slider_track = Rect::new(track_x - 20, slider_base_y, track_w + 40, 80);
+
+        // Tick marks for 6..=16 pt
+        for pt in 6..=16 {
+            let frac = (pt as f32 - 6.0) / 10.0;
+            let tx = track_x + (frac * track_w as f32).round() as i32;
+            fill_rect(
+                buf,
+                stride,
+                Rect::new(tx - 1, slider_base_y + 30, 2, 20),
+                fg,
+            );
+        }
+
+        // Knob for current font_size
+        let clamped = font_size.clamp(6.0, 16.0);
+        let kx = track_x + (((clamped - 6.0) / 10.0) * track_w as f32).round() as i32;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(kx - 4, slider_base_y + 16, 8, 48),
+            fg,
+        );
+
+        // Current pt value centered above knob
+        let val_str = format!("{:.0} pt", clamped);
+        let vw = val_str.chars().count() as i32 * self.font.char_w;
+        let vx = (kx - vw / 2).clamp(96, self.width - 96 - vw);
+        let vy = title_y + self.font.line_h + 8;
+        self.font.draw_text(buf, stride, vx, vy, &val_str, fg);
+
+        // Min "6" and Max "16" labels below slider
+        let lbl_y = slider_base_y + 70;
+        self.font_small.draw_text(
+            buf,
+            stride,
+            track_x - self.font_small.char_w / 2,
+            lbl_y,
+            "6",
+            fg,
+        );
+        self.font_small.draw_text(
+            buf,
+            stride,
+            track_x + track_w - self.font_small.char_w,
+            lbl_y,
+            "16",
+            fg,
+        );
+
+        // Bottom 3 buttons: A-, A+, OK (hidden while applying)
+        let btn_w = (self.width - 248) / 3; // 274
+        let btn_h = 92;
+        let btn_y = slider_base_y + self.font_small.line_h + 90;
+        self.btn_size_dec = Rect::new(108, btn_y, btn_w, btn_h);
+        self.btn_size_inc = Rect::new(124 + btn_w, btn_y, btn_w, btn_h);
+        self.btn_size_ok = Rect::new(140 + 2 * btn_w, btn_y, btn_w, btn_h);
+
+        if !applying {
+            for (r, label) in [
+                (self.btn_size_dec, "A-"),
+                (self.btn_size_inc, "A+"),
+                (self.btn_size_ok, "OK"),
+            ] {
+                draw_rect(buf, stride, r, fg);
+                let tw = label.chars().count() as i32 * self.font.char_w;
+                let tx = r.x + (r.w - tw) / 2;
+                let ty = r.y + (r.h - self.font.line_h) / 2;
+                self.font.draw_text(buf, stride, tx, ty, label, fg);
+            }
+        }
+
+        dialog
+    }
+
+    pub fn hit_text_size(&self, x: i32, y: i32) -> TextSizeAction {
+        if self.btn_size_dec.contains(x, y) {
+            return TextSizeAction::Dec;
+        }
+        if self.btn_size_inc.contains(x, y) {
+            return TextSizeAction::Inc;
+        }
+        if self.btn_size_ok.contains(x, y) {
+            return TextSizeAction::Ok;
+        }
+        if self.size_slider_track.contains(x, y) {
+            let track_x = 132;
+            let track_w = (self.width - 264).max(1);
+            let frac = ((x - track_x) as f32 / track_w as f32).clamp(0.0, 1.0);
+            let pt = (6.0 + frac * 10.0).round().clamp(6.0, 16.0);
+            return TextSizeAction::Set(pt);
+        }
+        TextSizeAction::None
+    }
+
+    /// Draws the BookOrbit newer-position sync dialog (`0x27f89c..0x27fd18`).
+    pub fn draw_sync_dialog(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        line1: &str,
+        line2: &str,
+        night: bool,
+    ) -> Rect {
+        let (bg, fg) = Self::colors(night);
+        let char_w = self.font.char_w;
+        let line_h = self.font.line_h;
+
+        let max_cols = ((self.width - 120) / char_w).max(1) as usize;
+        let inner_w = max_cols as i32 * char_w;
+        let box_w = inner_w + 56;
+        let btn_h = line_h + 24; // 64
+        let box_h = 3 * line_h + btn_h + 76; // 260
+        let bx = (self.width - box_w) / 2;
+        let by = (self.height - box_h) / 2;
+        let dialog = Rect::new(bx, by, box_w, box_h);
+
+        fill_rect(buf, stride, dialog, bg);
+        draw_rect(buf, stride, dialog, fg);
+        draw_rect(
+            buf,
+            stride,
+            Rect::new(bx + 6, by + 6, box_w - 12, box_h - 12),
+            fg,
+        );
+
+        let tx = bx + 28;
+        let ty = by + 28;
+        let h_txt = truncate_text("BookOrbit has a newer position", max_cols);
+        self.font.draw_text(buf, stride, tx, ty, &h_txt, fg);
+
+        let l1 = truncate_text(line1, max_cols);
+        self.font.draw_text(buf, stride, tx, ty + line_h, &l1, fg);
+
+        let l2 = truncate_text(line2, max_cols);
+        self.font
+            .draw_text(buf, stride, tx, ty + 2 * line_h, &l2, fg);
+
+        let btn_y = by + box_h - line_h - 52;
+        let btn_w = (inner_w - 16) / 2;
+        self.btn_sync_jump = Rect::new(tx, btn_y, btn_w, btn_h);
+        self.btn_sync_stay = Rect::new(tx + btn_w + 16, btn_y, btn_w, btn_h);
+
+        for (r, label) in [(self.btn_sync_jump, "Jump"), (self.btn_sync_stay, "Stay")] {
+            draw_rect(buf, stride, r, fg);
+            let tw = label.chars().count() as i32 * char_w;
+            let lx = r.x + (r.w - tw) / 2;
+            let ly = r.y + (r.h - line_h) / 2;
+            self.font.draw_text(buf, stride, lx, ly, label, fg);
+        }
+
+        dialog
+    }
+
+    pub fn hit_sync_dialog(&self, x: i32, y: i32) -> SyncDialogAction {
+        if self.btn_sync_jump.contains(x, y) {
+            return SyncDialogAction::Jump;
+        }
+        if self.btn_sync_stay.contains(x, y) {
+            return SyncDialogAction::Stay;
+        }
+        SyncDialogAction::None
+    }
+
+    /// Draws the bottom Jump-to-Page scrubber bar (`0x2ab0f0..0x2ab420` + `0x27fd6c`).
+    pub fn draw_jump_bar(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        prev_page: i32,
+        new_page: i32,
+        total: i32,
+        night: bool,
+    ) -> JumpBarLayout {
+        let (bg, fg) = Self::colors(night);
+        let total = total.max(1);
+        let panel_y = self.height - 104 - 2 * self.font.line_h; // 1264
+        let panel_h = self.height - panel_y; // 184
+        let panel = Rect::new(0, panel_y, self.width, panel_h);
+
+        fill_rect(buf, stride, panel, bg);
+        // Double top divider rule
+        fill_rect(buf, stride, Rect::new(0, panel_y, self.width, 2), fg);
+        fill_rect(buf, stride, Rect::new(0, panel_y + 4, self.width, 2), fg);
+
+        let track = Rect::new(64, panel_y + self.font.line_h + 24, self.width - 128, 24);
+        draw_rect(buf, stride, track, fg);
+
+        // Previous page marker (below track)
+        let prev_label = format!("prev p. {}", prev_page.clamp(1, total));
+        self.draw_jump_marker(buf, stride, track, prev_page, total, &prev_label, false, fg);
+
+        // New target page marker (above track)
+        let new_label = format!("new p. {}", new_page.clamp(1, total));
+        self.draw_jump_marker(buf, stride, track, new_page, total, &new_label, true, fg);
+
+        JumpBarLayout {
+            panel,
+            track,
+            total,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_jump_marker(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        track: Rect,
+        page: i32,
+        total: i32,
+        label: &str,
+        above: bool,
+        fg: u8,
+    ) {
+        let frac = if total > 1 {
+            ((page - 1) as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mx = track.x + 4 + (frac * (track.w - 8) as f32).round() as i32;
+        fill_rect(
+            buf,
+            stride,
+            Rect::new(mx - 3, track.y - 6, 6, track.h + 12),
+            fg,
+        );
+
+        let tw = label.chars().count() as i32 * self.font.char_w;
+        let lx = (mx - tw / 2).clamp(8, (self.width - tw - 8).max(8));
+        let ly = if above {
+            track.y - 6 - self.font.line_h
+        } else {
+            track.y + track.h + 6
+        };
+        self.font.draw_text(buf, stride, lx, ly, label, fg);
+    }
+
+    pub fn jump_page_at_x(&self, layout: &JumpBarLayout, x: i32) -> i32 {
+        let usable = (layout.track.w - 8).max(1);
+        let frac = ((x - (layout.track.x + 4)) as f32 / usable as f32).clamp(0.0, 1.0);
+        let total = layout.total.max(1);
+        (1 + (frac * (total - 1) as f32).round() as i32).clamp(1, total)
+    }
+}
