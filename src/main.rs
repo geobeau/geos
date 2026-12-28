@@ -5,6 +5,7 @@ mod font;
 mod library;
 mod matching;
 mod ota;
+mod power;
 mod render;
 mod ui;
 mod wifi;
@@ -24,9 +25,10 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::anki::{AnkiAction, AnkiExit, AnkiState};
 use crate::bookcache::BookCache;
-use crate::bookorbit::{RemoteBook, RemoteProgress, SyncCmd, SyncEvent, SyncWorker};
+use crate::bookorbit::{RemoteBook, RemoteProgress, SyncCmd, SyncEvent, SyncWorker, ThumbTarget};
 use crate::library::{Book, SavedPos, Settings};
 use crate::ota::OtaResult;
+use crate::power::PowerMonitor;
 use crate::render::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::ui::{
     format_tz_offset, read_sys_status, set_tz_offset_mins, JumpBarLayout, KeyAction, KeyboardMode,
@@ -40,6 +42,7 @@ const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 const MXCFB_SEND_UPDATE: libc::c_ulong = 0x4050_462e;
 const MXCFB_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xc008_462f;
+const GRAYSCALE_8BIT_INVERTED: u32 = 2;
 
 const WAVEFORM_MODE_DU: u32 = 1;
 const WAVEFORM_MODE_GC16: u32 = 2;
@@ -57,9 +60,14 @@ const SYNC_PUSH_INTERVAL_SECS: u64 = 120;
 const BG_COUNT_IDLE_MS: u64 = 700;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn handle_stop_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::Relaxed);
+extern "C" fn handle_stop_signal(sig: libc::c_int) {
+    if sig == libc::SIGTERM {
+        SIGTERM_RECEIVED.store(true, Ordering::Relaxed);
+    } else {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
 }
 
 fn install_signal_handlers() {
@@ -121,6 +129,20 @@ struct Fb {
     stride: usize,
     buf: Vec<u8>,
     marker: u32,
+    hw_inverted: bool,
+}
+
+fn copy_to_fb(src: &[u8], dst_ptr: *mut u8, hw_inverted: bool) {
+    unsafe {
+        if hw_inverted {
+            let dst = std::slice::from_raw_parts_mut(dst_ptr, src.len());
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = !s;
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+        }
+    }
 }
 
 impl Fb {
@@ -139,6 +161,8 @@ impl Fb {
         }
         let width = u32::from_le_bytes([vinfo[0], vinfo[1], vinfo[2], vinfo[3]]);
         let height = u32::from_le_bytes([vinfo[4], vinfo[5], vinfo[6], vinfo[7]]);
+        let grayscale = u32::from_le_bytes([vinfo[28], vinfo[29], vinfo[30], vinfo[31]]);
+        let hw_inverted = grayscale == GRAYSCALE_8BIT_INVERTED;
 
         let mut finfo = [0u8; 68];
         let rc_f = unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO as _, finfo.as_mut_ptr()) };
@@ -163,11 +187,13 @@ impl Fb {
         }
 
         eprintln!(
-            "[kr] fb {}x{} stride={} len={} rss={}",
+            "[kr] fb {}x{} stride={} len={} grayscale={} hw_inverted={} rss={}",
             width,
             height,
             stride,
             len,
+            grayscale,
+            hw_inverted,
             read_vmrss()
         );
 
@@ -180,6 +206,7 @@ impl Fb {
             stride,
             buf: vec![0xFFu8; len],
             marker: 0,
+            hw_inverted,
         }
     }
 
@@ -189,9 +216,11 @@ impl Fb {
     }
 
     fn present(&self) {
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.buf.as_ptr(), self.ptr, self.len);
-        }
+        copy_to_fb(&self.buf[..self.len], self.ptr, self.hw_inverted);
+    }
+
+    fn present_raw(&self) {
+        copy_to_fb(&self.buf[..self.len], self.ptr, false);
     }
 
     fn present_region(&self, top: u32, height: u32) {
@@ -202,7 +231,11 @@ impl Fb {
         }
         let count = bytes.min(self.len - start);
         unsafe {
-            std::ptr::copy_nonoverlapping(self.buf.as_ptr().add(start), self.ptr.add(start), count);
+            copy_to_fb(
+                &self.buf[start..start + count],
+                self.ptr.add(start),
+                self.hw_inverted,
+            );
         }
     }
 
@@ -270,6 +303,20 @@ impl Fb {
     fn refresh_full(&mut self, waveform_mode: u32, update_mode: u32) -> Duration {
         let t0 = Instant::now();
         self.present();
+        let region = MxcfbRect {
+            top: 0,
+            left: 0,
+            width: self.width,
+            height: self.height,
+        };
+        let marker = self.send_update(region, waveform_mode, update_mode, true);
+        self.wait_marker(marker);
+        t0.elapsed()
+    }
+
+    fn refresh_full_raw(&mut self, waveform_mode: u32, update_mode: u32) -> Duration {
+        let t0 = Instant::now();
+        self.present_raw();
         let region = MxcfbRect {
             top: 0,
             left: 0,
@@ -474,14 +521,151 @@ impl Touch {
     }
 }
 
-fn wait_for_input(fd: libc::c_int, timeout_ms: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
-    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+#[derive(Clone, Debug)]
+struct SleepBookInfo {
+    title: String,
+    author: String,
+    path: String,
+    thumbnail: Option<String>,
+    bookorbit_cover_key: Option<String>,
+}
+
+impl SleepBookInfo {
+    fn from_book(book: &Book) -> Self {
+        Self {
+            title: book.title.clone(),
+            author: book.author.clone(),
+            path: book.path.clone(),
+            thumbnail: book.thumbnail.clone(),
+            bookorbit_cover_key: book.bookorbit_cover_key().map(|s| s.to_string()),
+        }
+    }
+
+    fn from_path(path: &str) -> Self {
+        let (title, author) = library::parse_filename(path);
+        Self {
+            title,
+            author,
+            path: path.to_string(),
+            thumbnail: None,
+            bookorbit_cover_key: None,
+        }
+    }
+}
+
+fn wait_for_input_or_power(touch_fd: libc::c_int, power_fd: libc::c_int, timeout_ms: i32) -> bool {
+    if power_fd >= 0 {
+        let mut pfds = [
+            libc::pollfd {
+                fd: touch_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: power_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        rc > 0 && (pfds[0].revents & libc::POLLIN) != 0
+    } else {
+        let mut pfd = libc::pollfd {
+            fd: touch_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+}
+
+/// Handles `goingToScreenSaver` sleep transitions (displaying the full-screen book cover)
+/// and ignores legacy launcher `SIGTERM` emitted when `powerd` enters sleep.
+/// Returns `true` if the device slept and has just woken up.
+fn handle_power_and_signals(
+    fb: &mut Fb,
+    touch: &mut Touch,
+    ui: &mut Ui,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
+) -> bool {
+    power.drain_wake_pipe();
+    let mut do_sleep = power.poll_sleep_event();
+
+    if SIGTERM_RECEIVED.swap(false, Ordering::Relaxed) {
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut sleeping = do_sleep || power::is_powerd_sleeping();
+        while !sleeping && Instant::now() < deadline {
+            if power.poll_sleep_event() || power::is_powerd_sleeping() {
+                sleeping = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if sleeping {
+            eprintln!("[kr] ignoring legacy launcher SIGTERM during sleep");
+            do_sleep = true;
+        } else {
+            STOP_REQUESTED.store(true, Ordering::Relaxed);
+            return false;
+        }
+    }
+
+    if !do_sleep {
+        return false;
+    }
+
+    power::defer_suspend(4);
+    let saved_fb = fb.buf.clone();
+
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    let preview_sz = ui.cover_size();
+    let sleep_cover = sleep_book.and_then(|info| {
+        library::load_sleep_cover(
+            &info.path,
+            info.thumbnail.as_deref(),
+            info.bookorbit_cover_key.as_deref(),
+            preview_sz,
+            w,
+            h,
+        )
+    });
+
+    if let Some(raw) = sleep_cover {
+        if raw.len() == w * h {
+            let bg = 0x00u8;
+            fb.buf.fill(bg);
+            for row in 0..h {
+                let dst = row * fb.stride;
+                let src = row * w;
+                if dst + w <= fb.buf.len() {
+                    fb.buf[dst..dst + w].copy_from_slice(&raw[src..src + w]);
+                }
+            }
+        } else {
+            let (t, a) = sleep_book
+                .map(|b| (b.title.as_str(), b.author.as_str()))
+                .unwrap_or(("GeOS", ""));
+            ui.draw_sleep_fallback(&mut fb.buf, fb.stride, t, a);
+        }
+    } else {
+        let (t, a) = sleep_book
+            .map(|b| (b.title.as_str(), b.author.as_str()))
+            .unwrap_or(("GeOS", ""));
+        ui.draw_sleep_fallback(&mut fb.buf, fb.stride, t, a);
+    }
+
+    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+    eprintln!("[kr] sleep: cover displayed, waiting for wake");
+    power.wait_for_wake();
+    eprintln!("[kr] wake: restoring screen");
+
+    while let Ok(Some(_)) = touch.poll_touch() {}
+    fb.buf.copy_from_slice(&saved_fb);
+    fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+    true
 }
 
 fn read_vmrss() -> String {
@@ -528,12 +712,18 @@ fn lipc_get_int(prop: &str) -> Option<i32> {
         .ok()
 }
 
-fn adjust_frontlight(delta: i32) {
+fn read_frontlight() -> Option<(i32, i32)> {
+    let cur = lipc_get_int("flIntensity")?;
+    let max = lipc_get_int("flMaxIntensity").unwrap_or(24).max(1);
+    Some((cur.clamp(0, max), max))
+}
+
+fn adjust_frontlight(delta: i32) -> Option<(i32, i32)> {
     let Some(cur) = lipc_get_int("flIntensity") else {
         eprintln!("[kr] frontlight: cannot read flIntensity");
-        return;
+        return None;
     };
-    let max = lipc_get_int("flMaxIntensity").unwrap_or(24);
+    let max = lipc_get_int("flMaxIntensity").unwrap_or(24).max(1);
     let next = (cur + delta).clamp(0, max);
     let status = Command::new("lipc-set-prop")
         .args(["com.lab126.powerd", "flIntensity", &next.to_string()])
@@ -544,6 +734,7 @@ fn adjust_frontlight(delta: i32) {
         Err(e) => format!("err {}", e),
     };
     eprintln!("[kr] frontlight {} -> {} (max {}): {}", cur, next, max, res);
+    Some((next, max))
 }
 
 fn main() {
@@ -610,7 +801,7 @@ fn main() {
         let dump = fs::read(&dump_path).expect("read screen dump");
         let n = dump.len().min(fb.len);
         fb.buf[..n].copy_from_slice(&dump[..n]);
-        let dt = fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+        let dt = fb.refresh_full_raw(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
         eprintln!("[kr] restored {} bytes, refresh {:?}", n, dt);
         return;
     }
@@ -619,17 +810,24 @@ fn main() {
     let mut settings = library::load_settings();
     set_tz_offset_mins(settings.tz_offset_mins);
     let mut touch = Touch::open(fb.width, fb.height);
+    let mut power = PowerMonitor::start();
 
     if let Some(path) = book_path {
+        let mut ui = Ui::new(fb.width as i32, fb.height as i32);
+        ui.dark_mode = settings.night_mode;
         let mut rui = ReaderUi::new(fb.width as i32, fb.height as i32);
         let mut cache = BookCache::new(1, 180_000);
         let sync = SyncWorker::spawn(1, 1);
+        let sleep_book = SleepBookInfo::from_path(&path);
         run_reader(
             &mut fb,
             &mut touch,
+            &mut ui,
             &mut rui,
+            &mut power,
             &mut cache,
             &path,
+            &sleep_book,
             start_page,
             bench_turns,
             wave_mode,
@@ -640,9 +838,17 @@ fn main() {
         )
         .expect("open EPUB");
     } else {
-        run_library(&mut fb, &mut touch, wave_mode, update_mode, &mut settings);
+        run_library(
+            &mut fb,
+            &mut touch,
+            &mut power,
+            wave_mode,
+            update_mode,
+            &mut settings,
+        );
     }
 
+    power.shutdown();
     eprintln!("[kr] quit");
 }
 
@@ -712,14 +918,60 @@ fn load_selected_cover(
     library::load_cover(book, cw, ch)
 }
 
+fn build_thumb_targets(
+    books: &[Book],
+    filtered: &[usize],
+    selected: usize,
+    cover_w: usize,
+    cover_h: usize,
+) -> Vec<ThumbTarget> {
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    let mut push_book = |book: &Book| {
+        let Some(key) = book.bookorbit_cover_key() else {
+            return;
+        };
+        let Some(book_id) = book.bookorbit_id.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if !seen.insert(key.to_string()) {
+            return;
+        }
+        let preview_ok = library::load_remote_cover(key, cover_w as u32, cover_h as u32)
+            .map(|raw| !library::is_blank_cover_center(&raw, cover_w, cover_h))
+            .unwrap_or(false);
+        let full_ok = library::load_remote_cover_img(key).is_some();
+        if preview_ok && full_ok {
+            return;
+        }
+        targets.push(ThumbTarget {
+            cache_key: key.to_string(),
+            book_id: book_id.to_string(),
+            title: book.title.clone(),
+        });
+    };
+
+    if let Some(&idx) = filtered.get(selected) {
+        if let Some(book) = books.get(idx) {
+            push_book(book);
+        }
+    }
+    for book in books {
+        push_book(book);
+    }
+    targets
+}
+
 fn run_library(
     fb: &mut Fb,
     touch: &mut Touch,
+    power: &mut PowerMonitor,
     wave_mode: u32,
     update_mode: u32,
     settings: &mut Settings,
 ) {
     let mut ui = Ui::new(fb.width as i32, fb.height as i32);
+    ui.dark_mode = settings.night_mode;
     let mut rui = ReaderUi::new(fb.width as i32, fb.height as i32);
     let (cover_w, cover_h) = ui.cover_size();
 
@@ -817,7 +1069,13 @@ fn run_library(
         } else {
             500
         };
-        let has_touch = wait_for_input(touch.raw_fd(), poll_ms);
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), poll_ms);
+
+        let sleep_book = filtered
+            .get(selected)
+            .and_then(|&idx| books.get(idx))
+            .map(SleepBookInfo::from_book);
+        let woke = handle_power_and_signals(fb, touch, &mut ui, power, sleep_book.as_ref());
 
         if stop_requested() {
             break;
@@ -825,9 +1083,9 @@ fn run_library(
 
         let mut need_full_redraw = false;
         let mut need_cover_refresh = false;
-        let mut need_status_refresh = false;
+        let mut need_status_refresh = woke;
         let mut need_detail_refresh = false;
-        let mut auto_open_path: Option<String> = None;
+        let mut auto_open_path: Option<(String, SleepBookInfo)> = None;
 
         // Check toast expiration
         if toast
@@ -850,6 +1108,7 @@ fn run_library(
                     ui.draw_toast(&mut fb.buf, fb.stride, &msg);
                     fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
                     thread::sleep(Duration::from_millis(800));
+                    power.shutdown();
                     std::process::exit(ota::EXIT_CODE_UPDATED);
                 }
                 OtaResult::UpToDate { current, latest } => {
@@ -930,22 +1189,44 @@ fn run_library(
                         entries.len(),
                         remote_only.len()
                     );
-                    if !remote_only.is_empty() {
-                        sync.send(SyncCmd::FetchThumbnails(remote_only.clone()));
-                        if settings.auto_download {
-                            let to_dl: Vec<RemoteBook> = remote_only
-                                .into_iter()
-                                .filter(|r| !downloading.contains_key(&r.id))
-                                .collect();
-                            if !to_dl.is_empty() {
-                                sync.send(SyncCmd::AutoDownload(to_dl));
-                            }
+                    let thumb_targets =
+                        build_thumb_targets(&books, &filtered, selected, cover_w, cover_h);
+                    if !thumb_targets.is_empty() {
+                        sync.send(SyncCmd::FetchThumbnails(thumb_targets));
+                    }
+                    let local_paths: Vec<String> = books
+                        .iter()
+                        .filter(|b| b.remote.is_none() && library::supported_format(&b.path).is_some())
+                        .map(|b| b.path.clone())
+                        .collect();
+                    if !local_paths.is_empty() {
+                        sync.send(SyncCmd::PullLibraryProgress(local_paths));
+                    }
+                    if !remote_only.is_empty() && settings.auto_download {
+                        let to_dl: Vec<RemoteBook> = remote_only
+                            .into_iter()
+                            .filter(|r| !downloading.contains_key(&r.id))
+                            .collect();
+                        if !to_dl.is_empty() {
+                            sync.send(SyncCmd::AutoDownload(to_dl));
                         }
                     }
+                    let sel_has_bo_key = filtered
+                        .get(selected)
+                        .and_then(|&idx| books.get(idx))
+                        .and_then(|b| b.bookorbit_cover_key())
+                        .is_some();
                     if visible_changed {
                         cover = load_selected_cover(&ui, &books, &filtered, selected);
                         need_full_redraw = true;
                     } else {
+                        if cover.is_none() || sel_has_bo_key {
+                            let new_cov = load_selected_cover(&ui, &books, &filtered, selected);
+                            if new_cov.is_some() && new_cov != cover {
+                                cover = new_cov;
+                                need_cover_refresh = true;
+                            }
+                        }
                         need_status_refresh = true;
                     }
                 }
@@ -962,8 +1243,8 @@ fn run_library(
                     let is_selected = filtered
                         .get(selected)
                         .and_then(|&idx| books.get(idx))
-                        .and_then(|b| b.remote.as_ref())
-                        .map(|r| r.id == id)
+                        .and_then(|b| b.bookorbit_cover_key())
+                        .map(|k| k == id.as_str())
                         .unwrap_or(false);
                     if is_selected {
                         cover = load_selected_cover(&ui, &books, &filtered, selected);
@@ -1006,11 +1287,14 @@ fn run_library(
                     match result {
                         Ok(local_path) => {
                             eprintln!("[kr] download ok: {}", local_path);
+                            let mut opened_info: Option<SleepBookInfo> = None;
                             if let Some(pos) = books.iter().position(|b| {
                                 b.remote.as_ref().map(|r| r.id == id).unwrap_or(false)
                             }) {
                                 let prev_title: String = books[pos].title.nfc().collect();
                                 let prev_author: String = books[pos].author.nfc().collect();
+                                let prev_bo_id = books[pos].bookorbit_id.clone();
+                                let prev_bo_file_id = books[pos].bookorbit_file_id.clone();
                                 let now_ts = unix_now() as i64;
                                 if let Some(mut fresh) = library::book_from_file(&local_path) {
                                     if !prev_title.is_empty() {
@@ -1019,6 +1303,8 @@ fn run_library(
                                     if !prev_author.is_empty() {
                                         fresh.author = prev_author;
                                     }
+                                    fresh.bookorbit_id = prev_bo_id;
+                                    fresh.bookorbit_file_id = prev_bo_file_id;
                                     fresh.sort_key = now_ts;
                                     fresh.sort_src = "download";
                                     fresh.remote = None;
@@ -1029,6 +1315,7 @@ fn run_library(
                                     books[pos].sort_src = "download";
                                     books[pos].remote = None;
                                 }
+                                opened_info = Some(SleepBookInfo::from_book(&books[pos]));
                                 library::sort_books(&mut books);
                                 filtered = filter_books(&books, &search_query);
                                 if let Some(sel_pos) = filtered
@@ -1040,7 +1327,9 @@ fn run_library(
                                 cover = load_selected_cover(&ui, &books, &filtered, selected);
                             }
                             if should_open {
-                                auto_open_path = Some(local_path);
+                                let info = opened_info
+                                    .unwrap_or_else(|| SleepBookInfo::from_path(&local_path));
+                                auto_open_path = Some((local_path, info));
                             } else {
                                 need_full_redraw = true;
                             }
@@ -1057,7 +1346,17 @@ fn run_library(
                         }
                     }
                 }
-                SyncEvent::RemoteProgress { .. } => {}
+                SyncEvent::RemoteProgress { path, progress } => {
+                    let pct = (progress.percentage * 100.0).round().clamp(0.0, 100.0) as u8;
+                    library::save_remote_progress(&path, pct, progress.timestamp);
+                    if let Some(book) = books.iter_mut().find(|b| b.path == path) {
+                        let new_pct = library::display_percent(&book.path, book.percent);
+                        if new_pct != book.percent {
+                            book.percent = new_pct;
+                            need_full_redraw = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -1075,13 +1374,16 @@ fn run_library(
         }
 
         // Open freshly downloaded book if user requested it
-        if let Some(open_path) = auto_open_path {
+        if let Some((open_path, open_info)) = auto_open_path {
             if let Err(e) = run_reader(
                 fb,
                 touch,
+                &mut ui,
                 &mut rui,
+                power,
                 &mut book_cache,
                 &open_path,
+                &open_info,
                 None,
                 0,
                 wave_mode,
@@ -1096,6 +1398,7 @@ fn run_library(
                     Instant::now() + Duration::from_secs(3),
                 ));
             }
+            ui.dark_mode = settings.night_mode;
             refresh_library_after_reader(
                 &mut books,
                 &search_query,
@@ -1335,12 +1638,16 @@ fn run_library(
                         );
                     } else {
                         let path = books[book_idx].path.clone();
+                        let open_info = SleepBookInfo::from_book(&books[book_idx]);
                         if let Err(e) = run_reader(
                             fb,
                             touch,
+                            &mut ui,
                             &mut rui,
+                            power,
                             &mut book_cache,
                             &path,
+                            &open_info,
                             None,
                             0,
                             wave_mode,
@@ -1355,6 +1662,7 @@ fn run_library(
                                 Instant::now() + Duration::from_secs(3),
                             ));
                         }
+                        ui.dark_mode = settings.night_mode;
                         refresh_library_after_reader(
                             &mut books,
                             &search_query,
@@ -1415,7 +1723,14 @@ fn run_library(
                 );
             }
             LibraryAction::Search => {
-                if let Some(new_q) = run_search_modal(fb, touch, &mut ui, &search_query) {
+                if let Some(new_q) = run_search_modal(
+                    fb,
+                    touch,
+                    &mut ui,
+                    power,
+                    sleep_book.as_ref(),
+                    &search_query,
+                ) {
                     search_query = new_q;
                     filtered = filter_books(&books, &search_query);
                     selected = 0;
@@ -1467,8 +1782,16 @@ fn run_library(
                 }
             }
             LibraryAction::Menu => {
-                let menu_exit =
-                    run_settings_menu(fb, touch, &mut ui, settings, &mut ota_rx, &mut toast);
+                let menu_exit = run_settings_menu(
+                    fb,
+                    touch,
+                    &mut ui,
+                    power,
+                    sleep_book.as_ref(),
+                    settings,
+                    &mut ota_rx,
+                    &mut toast,
+                );
                 if menu_exit {
                     break;
                 }
@@ -1559,13 +1882,7 @@ fn refresh_library_after_reader(
 
     for book in books.iter_mut() {
         if book.remote.is_none() {
-            if let Some(pos) = library::load_position(&book.path) {
-                if pos.percent >= 0 {
-                    book.percent = pos.percent.clamp(0, 100) as u8;
-                } else if pos.total > 0 {
-                    book.percent = (((pos.page + 1).max(0) * 100) / pos.total).clamp(0, 100) as u8;
-                }
-            }
+            book.percent = library::display_percent(&book.path, book.percent);
         }
     }
     library::refresh_sort_keys(books);
@@ -1582,7 +1899,14 @@ fn refresh_library_after_reader(
     *scroll = (*scroll).min(max_sc);
 }
 
-fn run_search_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, initial: &str) -> Option<String> {
+fn run_search_modal(
+    fb: &mut Fb,
+    touch: &mut Touch,
+    ui: &mut Ui,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
+    initial: &str,
+) -> Option<String> {
     let mut query = initial.to_string();
     let mut layout = ui.draw_keyboard(&mut fb.buf, fb.stride, &query);
     fb.refresh_region(layout.panel, WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL);
@@ -1591,7 +1915,12 @@ fn run_search_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, initial: &str) 
         if stop_requested() {
             return None;
         }
-        if !wait_for_input(touch.raw_fd(), 500) {
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), 500);
+        let _ = handle_power_and_signals(fb, touch, ui, power, sleep_book);
+        if stop_requested() {
+            return None;
+        }
+        if !has_touch {
             continue;
         }
         let Ok(Some(ev)) = touch.poll_touch() else {
@@ -1636,7 +1965,14 @@ fn run_search_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, initial: &str) 
 
 /// Password-capable keyboard modal for Wi-Fi authentication.
 /// SECURITY: Never logs characters, length, or the entered password.
-fn run_password_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, ssid: &str) -> Option<String> {
+fn run_password_modal(
+    fb: &mut Fb,
+    touch: &mut Touch,
+    ui: &mut Ui,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
+    ssid: &str,
+) -> Option<String> {
     let title = format!(" Password: {} ", ssid);
     let mut text = String::new();
     let mut mode = KeyboardMode::Lower;
@@ -1647,7 +1983,12 @@ fn run_password_modal(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui, ssid: &str) -
         if stop_requested() {
             return None;
         }
-        if !wait_for_input(touch.raw_fd(), 500) {
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), 500);
+        let _ = handle_power_and_signals(fb, touch, ui, power, sleep_book);
+        if stop_requested() {
+            return None;
+        }
+        if !has_touch {
             continue;
         }
         let Ok(Some(ev)) = touch.poll_touch() else {
@@ -1728,7 +2069,11 @@ fn spawn_wifi_scan() -> Receiver<WifiOpResult> {
 fn spawn_wifi_toggle(on: bool) -> Receiver<WifiOpResult> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = wifi::set_enabled(on);
+        let res = if on {
+            wifi::enable_and_wait()
+        } else {
+            wifi::set_enabled(false)
+        };
         let _ = tx.send(WifiOpResult::Toggle(on, res));
     });
     rx
@@ -1753,7 +2098,13 @@ fn spawn_wifi_connect_new(ssid: String, password: Option<String>) -> Receiver<Wi
 }
 
 /// Returns `true` if user chose Quit (exit app), `false` to return to Settings Menu.
-fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
+fn run_wifi_screen(
+    fb: &mut Fb,
+    touch: &mut Touch,
+    ui: &mut Ui,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
+) -> bool {
     let mut wifi_status = wifi::get_status();
     let mut networks: Vec<WifiNetwork> = Vec::new();
     let mut scroll: usize = 0;
@@ -1762,11 +2113,13 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
     let mut op_rx: Option<Receiver<WifiOpResult>> = None;
 
     if wifi_status.enabled {
+        let msg = if !wifi::is_ready() {
+            "Starting Wi-Fi..."
+        } else {
+            "Scanning Wi-Fi..."
+        };
         op_rx = Some(spawn_wifi_scan());
-        toast = Some((
-            "Scanning Wi-Fi...".to_string(),
-            Instant::now() + Duration::from_secs(15),
-        ));
+        toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(25)));
     }
 
     let mut layout = ui.draw_wifi_screen(
@@ -1788,9 +2141,16 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
         }
 
         let poll_ms = if op_rx.is_some() { 100 } else { 500 };
-        let has_touch = wait_for_input(touch.raw_fd(), poll_ms);
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), poll_ms);
+        let woke = handle_power_and_signals(fb, touch, ui, power, sleep_book);
+        if stop_requested() {
+            return true;
+        }
 
-        let mut redraw = false;
+        let mut redraw = woke;
+        if woke {
+            status = read_sys_status();
+        }
 
         if toast
             .as_ref()
@@ -1815,7 +2175,7 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
                                 op_rx = Some(spawn_wifi_scan());
                                 toast = Some((
                                     "Scanning Wi-Fi...".to_string(),
-                                    Instant::now() + Duration::from_secs(15),
+                                    Instant::now() + Duration::from_secs(20),
                                 ));
                             } else {
                                 networks.clear();
@@ -1940,11 +2300,11 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
                     op_rx = Some(spawn_wifi_toggle(target));
                     toast = Some((
                         if target {
-                            "Enabling Wi-Fi...".to_string()
+                            "Starting Wi-Fi...".to_string()
                         } else {
                             "Disabling Wi-Fi...".to_string()
                         },
-                        Instant::now() + Duration::from_secs(15),
+                        Instant::now() + Duration::from_secs(25),
                     ));
                     layout = ui.draw_wifi_screen(
                         &mut fb.buf,
@@ -1971,7 +2331,7 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
                         op_rx = Some(spawn_wifi_scan());
                         toast = Some((
                             "Scanning Wi-Fi...".to_string(),
-                            Instant::now() + Duration::from_secs(15),
+                            Instant::now() + Duration::from_secs(25),
                         ));
                     }
                     layout = ui.draw_wifi_screen(
@@ -2041,7 +2401,7 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
                             ));
                             op_rx = Some(spawn_wifi_connect_new(net.ssid, None));
                         } else if let Some(password) =
-                            run_password_modal(fb, touch, ui, &net.ssid)
+                            run_password_modal(fb, touch, ui, power, sleep_book, &net.ssid)
                         {
                             eprintln!("[kr] wifi connecting secured network {}", net.ssid);
                             toast = Some((
@@ -2071,21 +2431,26 @@ fn run_wifi_screen(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> bool {
 }
 
 /// Returns `true` if user chose Quit (exit app), `false` to return to Library.
+#[allow(clippy::too_many_arguments)]
 fn run_settings_menu(
     fb: &mut Fb,
     touch: &mut Touch,
     ui: &mut Ui,
+    power: &mut PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
     settings: &mut Settings,
     ota_rx: &mut Option<Receiver<OtaResult>>,
     toast: &mut Option<(String, Instant)>,
 ) -> bool {
     let mut status = read_sys_status();
+    let mut frontlight = read_frontlight();
     let mut wifi_enabled = wifi::get_status().enabled;
     let mut layout = ui.draw_menu(
         &mut fb.buf,
         fb.stride,
         settings.auto_download,
         settings.night_mode,
+        frontlight,
         wifi_enabled,
         settings.tz_offset_mins,
         &status,
@@ -2101,9 +2466,16 @@ fn run_settings_menu(
         }
 
         let poll_ms = if ota_rx.is_some() { 100 } else { 500 };
-        let has_touch = wait_for_input(touch.raw_fd(), poll_ms);
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), poll_ms);
+        let woke = handle_power_and_signals(fb, touch, ui, power, sleep_book);
+        if stop_requested() {
+            return true;
+        }
 
-        let mut redraw = false;
+        let mut redraw = woke;
+        if woke {
+            frontlight = read_frontlight();
+        }
 
         if toast
             .as_ref()
@@ -2126,6 +2498,7 @@ fn run_settings_menu(
                         fb.stride,
                         settings.auto_download,
                         settings.night_mode,
+                        frontlight,
                         wifi_enabled,
                         settings.tz_offset_mins,
                         &status,
@@ -2133,6 +2506,7 @@ fn run_settings_menu(
                     ui.draw_toast(&mut fb.buf, fb.stride, &msg);
                     fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
                     thread::sleep(Duration::from_millis(800));
+                    power.shutdown();
                     std::process::exit(ota::EXIT_CODE_UPDATED);
                 }
                 OtaResult::UpToDate { current, latest } => {
@@ -2168,6 +2542,7 @@ fn run_settings_menu(
                 fb.stride,
                 settings.auto_download,
                 settings.night_mode,
+                frontlight,
                 wifi_enabled,
                 settings.tz_offset_mins,
                 &status,
@@ -2198,26 +2573,48 @@ fn run_settings_menu(
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    frontlight,
                     wifi_enabled,
                     settings.tz_offset_mins,
                     &status,
                 );
                 fb.refresh_region(layout.auto_dl_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
             }
-            MenuAction::ToggleNightMode => {
+            MenuAction::ToggleDarkMode => {
                 settings.night_mode = !settings.night_mode;
+                ui.dark_mode = settings.night_mode;
                 library::save_settings(settings);
-                eprintln!("[kr] settings night_mode={}", settings.night_mode);
+                eprintln!("[kr] settings dark_mode={}", settings.night_mode);
                 layout = ui.draw_menu(
                     &mut fb.buf,
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    frontlight,
                     wifi_enabled,
                     settings.tz_offset_mins,
                     &status,
                 );
-                fb.refresh_region(layout.night_mode_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+                fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
+            }
+            MenuAction::LumDec | MenuAction::LumInc => {
+                let delta = if act == MenuAction::LumDec { -2 } else { 2 };
+                if let Some(updated) = adjust_frontlight(delta) {
+                    frontlight = Some(updated);
+                }
+                layout = ui.draw_menu(
+                    &mut fb.buf,
+                    fb.stride,
+                    settings.auto_download,
+                    settings.night_mode,
+                    frontlight,
+                    wifi_enabled,
+                    settings.tz_offset_mins,
+                    &status,
+                );
+                let header_strip =
+                    Rect::new(24, 256 - ui.line_h / 2, ui.width - 48, ui.line_h + 4);
+                fb.refresh_region(header_strip, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
             }
             MenuAction::ToggleWifi => {
                 let target = !wifi_enabled;
@@ -2231,6 +2628,7 @@ fn run_settings_menu(
                             fb.stride,
                             settings.auto_download,
                             settings.night_mode,
+                            frontlight,
                             wifi_enabled,
                             settings.tz_offset_mins,
                             &status,
@@ -2257,6 +2655,7 @@ fn run_settings_menu(
                             fb.stride,
                             settings.auto_download,
                             settings.night_mode,
+                            frontlight,
                             wifi_enabled,
                             settings.tz_offset_mins,
                             &status,
@@ -2270,16 +2669,18 @@ fn run_settings_menu(
             }
             MenuAction::OpenWifi => {
                 eprintln!("[kr] settings open wifi");
-                if run_wifi_screen(fb, touch, ui) {
+                if run_wifi_screen(fb, touch, ui, power, sleep_book) {
                     return true;
                 }
                 wifi_enabled = wifi::get_status().enabled;
                 status = read_sys_status();
+                frontlight = read_frontlight();
                 layout = ui.draw_menu(
                     &mut fb.buf,
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    frontlight,
                     wifi_enabled,
                     settings.tz_offset_mins,
                     &status,
@@ -2309,6 +2710,7 @@ fn run_settings_menu(
                     fb.stride,
                     settings.auto_download,
                     settings.night_mode,
+                    frontlight,
                     wifi_enabled,
                     settings.tz_offset_mins,
                     &status,
@@ -2342,6 +2744,7 @@ fn run_settings_menu(
                         fb.stride,
                         settings.auto_download,
                         settings.night_mode,
+                        frontlight,
                         wifi_enabled,
                         settings.tz_offset_mins,
                         &status,
@@ -2354,15 +2757,17 @@ fn run_settings_menu(
             }
             MenuAction::OpenSurprise => {
                 eprintln!("[kr] settings open surprise");
-                match run_anki(fb, touch, ui) {
+                match run_anki(fb, touch, ui, power, sleep_book) {
                     AnkiExit::Quit => return true,
                     AnkiExit::Back => {
                         status = read_sys_status();
+                        frontlight = read_frontlight();
                         layout = ui.draw_menu(
                             &mut fb.buf,
                             fb.stride,
                             settings.auto_download,
                             settings.night_mode,
+                            frontlight,
                             wifi_enabled,
                             settings.tz_offset_mins,
                             &status,
@@ -2378,7 +2783,13 @@ fn run_settings_menu(
     }
 }
 
-fn run_anki(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> AnkiExit {
+fn run_anki(
+    fb: &mut Fb,
+    touch: &mut Touch,
+    ui: &mut Ui,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
+) -> AnkiExit {
     let mut state = AnkiState::new();
     let mut undo_stack: Vec<AnkiState> = Vec::new();
     let lay = anki::layout(ui);
@@ -2392,7 +2803,21 @@ fn run_anki(fb: &mut Fb, touch: &mut Touch, ui: &mut Ui) -> AnkiExit {
         if stop_requested() {
             return AnkiExit::Quit;
         }
-        if !wait_for_input(touch.raw_fd(), 500) {
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), 500);
+        let woke = handle_power_and_signals(fb, touch, ui, power, sleep_book);
+        if stop_requested() {
+            return AnkiExit::Quit;
+        }
+        if woke {
+            status = read_sys_status();
+            anki::render(&mut fb.buf, fb.stride, ui, &state, &status);
+            fb.refresh_region(
+                Rect::new(0, 0, ui.width, ui.top_h),
+                WAVEFORM_MODE_DU,
+                UPDATE_MODE_PARTIAL,
+            );
+        }
+        if !has_touch {
             continue;
         }
         let Ok(Some(ev)) = touch.poll_touch() else {
@@ -2491,22 +2916,38 @@ fn save_reader_position(
 ) -> (i32, i32, u8) {
     let total = book.total_pages().unwrap_or(0);
     let global = book.global_page(chapter, page).unwrap_or(page + 1);
-    let pct = if total > 0 {
-        ((global * 100) / total).clamp(0, 100) as u8
+    let (save_page, save_total, save_pct_opt, pct_u8) = if total > 0 {
+        let p = ((global * 100) / total).clamp(0, 100) as u8;
+        ((global - 1).max(0), total, p as i32, p)
+    } else if let Some(prev) = library::load_position(path) {
+        let prev_pct = if prev.percent >= 0 {
+            prev.percent.clamp(0, 100)
+        } else if prev.total > 0 {
+            (((prev.page + 1).max(0) * 100) / prev.total).clamp(0, 100)
+        } else {
+            -1
+        };
+        let (sp, st) = if prev.chapter == chapter && prev.chapter_page == page {
+            (prev.page, prev.total)
+        } else {
+            ((global - 1).max(0), 0)
+        };
+        let pu = if prev_pct >= 0 { prev_pct as u8 } else { 0 };
+        (sp, st, prev_pct, pu)
     } else {
-        0
+        ((global - 1).max(0), 0, -1, 0)
     };
     let saved = SavedPos {
-        page: (global - 1).max(0),
-        total,
+        page: save_page,
+        total: save_total,
         font_size,
         ts: unix_now(),
         chapter,
         chapter_page: page,
-        percent: if total > 0 { pct as i32 } else { -1 },
+        percent: save_pct_opt,
     };
     library::save_position(path, saved);
-    (global, total, pct)
+    (global, save_total, pct_u8)
 }
 
 fn request_sync_push(
@@ -2561,9 +3002,12 @@ fn median(vals: &mut [f64]) -> f64 {
 fn run_reader(
     fb: &mut Fb,
     touch: &mut Touch,
+    sleep_ui: &mut Ui,
     rui: &mut ReaderUi,
+    power: &PowerMonitor,
     book_cache: &mut BookCache,
     path: &str,
+    sleep_book: &SleepBookInfo,
     cli_page: Option<usize>,
     bench_turns: usize,
     wave_mode: u32,
@@ -2630,7 +3074,7 @@ fn run_reader(
                 .and_then(|t| book.global_page(chapter, page).map(|g| (g, t)));
             let pct = page_info
                 .map(|(g, t)| ((g * 100) / t.max(1)).clamp(0, 100) as u8)
-                .unwrap_or(0);
+                .unwrap_or_else(|| library::saved_percent(path).unwrap_or(0));
             rui.draw_top_bar(&mut fb.buf, fb.stride, page_info, pct, &status, night);
             render_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -2703,7 +3147,7 @@ fn run_reader(
             .and_then(|t| book.global_page(chapter, page).map(|g| (g, t)));
         let pct = page_info
             .map(|(g, t)| ((g * 100) / t.max(1)).clamp(0, 100) as u8)
-            .unwrap_or(0);
+            .unwrap_or_else(|| library::saved_percent(path).unwrap_or(0));
         rui.draw_top_bar(&mut fb.buf, fb.stride, page_info, pct, &status, night);
         let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let refresh_dt = fb.refresh_full(wm, um);
@@ -2734,6 +3178,8 @@ fn run_reader(
                     progress,
                 } = ev
                 {
+                    let pct = (progress.percentage * 100.0).round().clamp(0.0, 100.0) as u8;
+                    library::save_remote_progress(&ev_path, pct, progress.timestamp);
                     if ev_path == path && !sync_dialog_shown {
                         pending_remote = Some(progress);
                     }
@@ -2765,7 +3211,19 @@ fn run_reader(
                             if stop_requested() {
                                 break;
                             }
-                            if !wait_for_input(touch.raw_fd(), 500) {
+                            let has_t =
+                                wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), 500);
+                            let _ = handle_power_and_signals(
+                                fb,
+                                touch,
+                                sleep_ui,
+                                power,
+                                Some(sleep_book),
+                            );
+                            if stop_requested() {
+                                break;
+                            }
+                            if !has_t {
                                 continue;
                             }
                             let Ok(Some(ev)) = touch.poll_touch() else {
@@ -2825,10 +3283,27 @@ fn run_reader(
         }
 
         let poll_ms = if !all_counted { 10 } else { 500 };
-        let has_touch = wait_for_input(touch.raw_fd(), poll_ms);
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), poll_ms);
+        let woke = handle_power_and_signals(fb, touch, sleep_ui, power, Some(sleep_book));
 
         if stop_requested() {
             break;
+        }
+
+        if woke {
+            let status = read_sys_status();
+            let page_info = book
+                .total_pages()
+                .and_then(|t| book.global_page(chapter, page).map(|g| (g, t)));
+            let pct = page_info
+                .map(|(g, t)| ((g * 100) / t.max(1)).clamp(0, 100) as u8)
+                .unwrap_or_else(|| library::saved_percent(path).unwrap_or(0));
+            rui.draw_top_bar(&mut fb.buf, fb.stride, page_info, pct, &status, night);
+            fb.refresh_region(
+                Rect::new(0, 0, rui.width, rui.bar_h),
+                WAVEFORM_MODE_DU,
+                UPDATE_MODE_PARTIAL,
+            );
         }
 
         if !has_touch {
@@ -2892,7 +3367,7 @@ fn run_reader(
                         .and_then(|t| book.global_page(chapter, page).map(|g| (g, t)));
                     let pct = page_info
                         .map(|(g, t)| ((g * 100) / t.max(1)).clamp(0, 100) as u8)
-                        .unwrap_or(0);
+                        .unwrap_or_else(|| library::saved_percent(path).unwrap_or(0));
                     rui.draw_top_bar(&mut fb.buf, fb.stride, page_info, pct, &status, night);
                 }
                 menu_open = true;
@@ -2953,11 +3428,12 @@ fn run_reader(
                 ReaderMenuAction::Library => {
                     break;
                 }
-                ReaderMenuAction::ToggleNight => {
+                ReaderMenuAction::ToggleDark => {
                     night = !night;
                     settings.night_mode = night;
+                    sleep_ui.dark_mode = night;
                     library::save_settings(settings);
-                    eprintln!("[kr] settings night_mode={}", night);
+                    eprintln!("[kr] settings dark_mode={}", night);
                     menu_open = false;
                     render_current(fb, rui, book, chapter, page, night, wave_mode, update_mode)?;
                 }
@@ -2973,7 +3449,16 @@ fn run_reader(
                     };
                     let initial_size = (font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                     menu_open = false;
-                    let new_size = run_text_size_modal(fb, touch, rui, initial_size, night);
+                    let new_size = run_text_size_modal(
+                        fb,
+                        touch,
+                        sleep_ui,
+                        rui,
+                        power,
+                        Some(sleep_book),
+                        initial_size,
+                        night,
+                    );
                     if (new_size - font_size).abs() >= 0.01 {
                         let old_frac = match (book.global_page(chapter, page), book.total_pages()) {
                             (Some(g), Some(t)) if t > 0 => (g as f64 / t as f64).clamp(0.0, 1.0),
@@ -2991,6 +3476,7 @@ fn run_reader(
                         font_size = new_size;
                         book.relayout(content_w, content_h, font_size)?;
                         let total_now = book.count_all_pages().max(1);
+                        let _ = book.save_accel();
                         all_counted = true;
                         let target_pg =
                             ((old_frac * total_now as f64).round() as i32).clamp(1, total_now);
@@ -3003,14 +3489,15 @@ fn run_reader(
                     render_current(fb, rui, book, chapter, page, night, wave_mode, update_mode)?;
                 }
                 ReaderMenuAction::LumDec => {
-                    adjust_frontlight(-2);
+                    let _ = adjust_frontlight(-2);
                 }
                 ReaderMenuAction::LumInc => {
-                    adjust_frontlight(2);
+                    let _ = adjust_frontlight(2);
                 }
                 ReaderMenuAction::JumpTo => {
                     menu_open = false;
                     let total = book.count_all_pages().max(1);
+                    let _ = book.save_accel();
                     all_counted = true;
                     let cur = book.global_page(chapter, page).unwrap_or(1);
                     jump_origin = (chapter, page);
@@ -3128,10 +3615,14 @@ fn run_reader(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_text_size_modal(
     fb: &mut Fb,
     touch: &mut Touch,
+    sleep_ui: &mut Ui,
     rui: &mut ReaderUi,
+    power: &PowerMonitor,
+    sleep_book: Option<&SleepBookInfo>,
     initial_size: f32,
     night: bool,
 ) -> f32 {
@@ -3143,7 +3634,12 @@ fn run_text_size_modal(
         if stop_requested() {
             return size;
         }
-        if !wait_for_input(touch.raw_fd(), 500) {
+        let has_touch = wait_for_input_or_power(touch.raw_fd(), power.wake_fd(), 500);
+        let _ = handle_power_and_signals(fb, touch, sleep_ui, power, sleep_book);
+        if stop_requested() {
+            return size;
+        }
+        if !has_touch {
             continue;
         }
         let Ok(Some(ev)) = touch.poll_touch() else {

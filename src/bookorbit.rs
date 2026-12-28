@@ -49,9 +49,16 @@ pub struct RemoteProgress {
     pub timestamp: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct ThumbTarget {
+    pub cache_key: String,
+    pub book_id: String,
+    pub title: String,
+}
+
 pub enum SyncCmd {
     FetchManifest,
-    FetchThumbnails(Vec<RemoteBook>),
+    FetchThumbnails(Vec<ThumbTarget>),
     AutoDownload(Vec<RemoteBook>),
     Download(RemoteBook),
     PushProgress {
@@ -63,6 +70,7 @@ pub enum SyncCmd {
     PullProgress {
         path: String,
     },
+    PullLibraryProgress(Vec<String>),
 }
 
 pub enum SyncEvent {
@@ -282,8 +290,8 @@ fn handle_cmd(cmd: SyncCmd, ev_tx: &Sender<SyncEvent>, thumb_w: usize, thumb_h: 
                 let _ = ev_tx.send(SyncEvent::Error(err));
             }
         },
-        SyncCmd::FetchThumbnails(books) => {
-            fetch_thumbnails(&cfg, &books, ev_tx, thumb_w, thumb_h);
+        SyncCmd::FetchThumbnails(targets) => {
+            fetch_thumbnails(&cfg, &targets, ev_tx, thumb_w, thumb_h);
         }
         SyncCmd::AutoDownload(books) => {
             let total = books.len();
@@ -309,6 +317,14 @@ fn handle_cmd(cmd: SyncCmd, ev_tx: &Sender<SyncEvent>, thumb_w: usize, thumb_h: 
         }
         SyncCmd::PullProgress { path } => {
             pull_progress(&cfg, &path, ev_tx);
+        }
+        SyncCmd::PullLibraryProgress(paths) => {
+            for path in paths {
+                if !has_wifi() {
+                    break;
+                }
+                pull_progress(&cfg, &path, ev_tx);
+            }
         }
     }
 }
@@ -792,37 +808,43 @@ pub fn load_manifest_cache() -> Vec<RemoteBook> {
 
 fn fetch_thumbnails(
     cfg: &Config,
-    books: &[RemoteBook],
+    targets: &[ThumbTarget],
     ev_tx: &Sender<SyncEvent>,
     thumb_w: usize,
     thumb_h: usize,
 ) {
-    for book in books {
-        if crate::library::load_remote_cover(&book.id, thumb_w as u32, thumb_h as u32).is_some() {
+    for target in targets {
+        let preview_ok =
+            crate::library::load_remote_cover(&target.cache_key, thumb_w as u32, thumb_h as u32)
+                .map(|raw| !crate::library::is_blank_cover_center(&raw, thumb_w, thumb_h))
+                .unwrap_or(false);
+        let full_ok = crate::library::load_remote_cover_img(&target.cache_key).is_some();
+        if preview_ok && full_ok {
             continue;
         }
-        if book.book_id.is_empty() {
-            eprintln!("[kr] thumbnail failed: {}: no book id", book.title);
+        if target.book_id.is_empty() {
+            eprintln!("[kr] thumbnail failed: {}: no book id", target.title);
             continue;
         }
 
         let url = format!(
             "{}/koreader/plugin/catalog/books/{}/thumbnail",
             cfg.server_url,
-            url_encode(&book.book_id)
+            url_encode(&target.book_id)
         );
         let resp = match get_with_redirects(cfg, &url) {
             Ok(r) => r,
             Err(err) => {
-                eprintln!("[kr] thumbnail failed: {}: {}", book.title, err);
+                eprintln!("[kr] thumbnail failed: {}: {}", target.title, err);
                 continue;
             }
         };
 
-        if !resp.content_type().starts_with("image/") {
+        let content_type = resp.content_type().to_string();
+        if !content_type.starts_with("image/") {
             eprintln!(
-                "[kr] thumbnail failed: {}: unexpected content type",
-                book.title
+                "[kr] thumbnail failed: {}: unexpected content type {}",
+                target.title, content_type
             );
             continue;
         }
@@ -833,26 +855,38 @@ fn fetch_thumbnails(
             .take(MAX_THUMB_BYTES)
             .read_to_end(&mut bytes)
         {
-            eprintln!("[kr] thumbnail failed: {}: read error: {}", book.title, e);
+            eprintln!("[kr] thumbnail failed: {}: read error: {}", target.title, e);
             continue;
         }
         if bytes.is_empty() {
-            eprintln!("[kr] thumbnail failed: {}: empty thumbnail", book.title);
+            eprintln!("[kr] thumbnail failed: {}: empty thumbnail", target.title);
             continue;
         }
 
         let raw = match crate::library::decode_and_fit_cover(&bytes, thumb_w, thumb_h) {
             Some(buf) => buf,
             None => {
-                eprintln!("[kr] thumbnail undecodable: {}", book.title);
+                eprintln!(
+                    "[kr] thumbnail undecodable: {} (ct={}, bytes={})",
+                    target.title,
+                    content_type,
+                    bytes.len()
+                );
                 continue;
             }
         };
 
-        if crate::library::save_remote_cover(&book.id, thumb_w as u32, thumb_h as u32, &raw) {
-            let _ = ev_tx.send(SyncEvent::ThumbnailReady(book.id.clone()));
+        if crate::library::is_blank_cover_center(&raw, thumb_w, thumb_h) {
+            eprintln!("[kr] thumbnail blank, skipping: {}", target.title);
+            continue;
+        }
+
+        let _ = crate::library::save_remote_cover_img(&target.cache_key, &bytes);
+        if crate::library::save_remote_cover(&target.cache_key, thumb_w as u32, thumb_h as u32, &raw)
+        {
+            let _ = ev_tx.send(SyncEvent::ThumbnailReady(target.cache_key.clone()));
         } else {
-            eprintln!("[kr] thumbnail undecodable: {}", book.title);
+            eprintln!("[kr] thumbnail save failed: {}", target.title);
         }
     }
 }
@@ -979,7 +1013,7 @@ fn download_book_inner(
 }
 
 fn push_progress(cfg: &Config, path: &str, percentage: f64, progress: &str, timestamp: i64) {
-    let doc_hash = match crate::matching::partial_md5(path) {
+    let doc_hash = match crate::matching::cached_partial_md5(path) {
         Some(h) => h,
         None => {
             eprintln!("[kr] sync push {}: cannot hash file", path);
@@ -1038,7 +1072,7 @@ fn push_progress(cfg: &Config, path: &str, percentage: f64, progress: &str, time
 }
 
 fn pull_progress(cfg: &Config, path: &str, ev_tx: &Sender<SyncEvent>) {
-    let doc_hash = match crate::matching::partial_md5(path) {
+    let doc_hash = match crate::matching::cached_partial_md5(path) {
         Some(h) => h,
         None => {
             eprintln!("[kr] sync pull {}: cannot hash file", path);

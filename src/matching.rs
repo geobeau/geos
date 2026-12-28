@@ -240,7 +240,6 @@ fn cached_partial_md5_locked(
     Some(hash)
 }
 
-#[allow(dead_code)]
 pub fn cached_partial_md5(path: &str) -> Option<String> {
     let mut guard = HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(load_hashes_file);
@@ -374,6 +373,12 @@ pub fn apply_manifest(books: &mut Vec<Book>, manifest: &[RemoteBook]) {
                 let remote = &manifest[idx];
                 book.title = remote.title.nfc().collect();
                 book.author = remote.author.nfc().collect();
+                if !remote.book_id.is_empty() {
+                    book.bookorbit_id = Some(remote.book_id.clone());
+                }
+                if !remote.id.is_empty() {
+                    book.bookorbit_file_id = Some(remote.id.clone());
+                }
                 matched_remote.insert(idx);
             }
         }
@@ -416,6 +421,16 @@ pub fn apply_manifest(books: &mut Vec<Book>, manifest: &[RemoteBook]) {
             sort_key,
             sort_src,
             remote: Some(item.clone()),
+            bookorbit_id: if item.book_id.is_empty() {
+                None
+            } else {
+                Some(item.book_id.clone())
+            },
+            bookorbit_file_id: if item.id.is_empty() {
+                None
+            } else {
+                Some(item.id.clone())
+            },
         });
     }
 }

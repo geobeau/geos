@@ -6,7 +6,12 @@ use std::time::Duration;
 
 const WLAN_IFACE: &str = "wlan0";
 const WLAN_OPERSTATE_PATH: &str = "/sys/class/net/wlan0/operstate";
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const READY_POLL_ATTEMPTS: usize = 35;
+const SCAN_RETRY_INTERVAL: Duration = Duration::from_millis(600);
+const SCAN_RETRY_ATTEMPTS: usize = 6;
 const SCAN_WAIT: Duration = Duration::from_millis(2200);
+const SCAN_EMPTY_RETRY_WAIT: Duration = Duration::from_millis(1500);
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECT_POLL_ATTEMPTS: usize = 20;
 
@@ -91,6 +96,15 @@ fn wpa_cli(args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("wpa_cli exec failed: {}", e))?;
     if !out.status.success() {
+        // Log only the subcommand name (never full args, which may hold Wi-Fi passwords).
+        let cmd = args.first().copied().unwrap_or("");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!(
+            "[kr] wifi: wpa_cli {} exit {:?}: {}",
+            cmd,
+            out.status.code(),
+            stderr.trim()
+        );
         return Err(format!("wpa_cli failed (exit {:?})", out.status.code()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -326,26 +340,44 @@ fn list_saved_networks() -> HashMap<String, (u32, bool)> {
     saved
 }
 
-pub fn scan_networks() -> Result<Vec<WifiNetwork>, String> {
-    let status = get_status();
-    if !status.enabled {
-        return Err("Wi-Fi is turned off".to_string());
+pub(crate) fn is_wpa_state_ready(state: Option<&str>) -> bool {
+    matches!(
+        state,
+        Some(s) if !s.is_empty() && !matches!(s, "INTERFACE_DISABLED" | "UNINITIALIZED")
+    )
+}
+
+pub fn is_ready() -> bool {
+    let Ok(out) = wpa_cli(&["status"]) else {
+        return false;
+    };
+    let (state, _, _) = parse_wpa_status(&out);
+    is_wpa_state_ready(state.as_deref())
+}
+
+pub fn wait_for_ready() -> Result<(), String> {
+    for _ in 0..READY_POLL_ATTEMPTS {
+        if is_wireless_enabled() == Some(false) {
+            return Err("Wi-Fi is turned off".to_string());
+        }
+        if is_ready() {
+            return Ok(());
+        }
+        thread::sleep(READY_POLL_INTERVAL);
     }
+    Err("Wi-Fi is still starting - tap Scan again".to_string())
+}
 
-    let scan_out = wpa_cli(&["scan"])?;
-    let scan_ok = scan_out
-        .lines()
-        .any(|l| matches!(l.trim(), "OK" | "FAIL-BUSY"));
-    if !scan_ok {
-        return Err("Wi-Fi scan failed".to_string());
-    }
+pub fn enable_and_wait() -> Result<(), String> {
+    set_enabled(true)?;
+    wait_for_ready()
+}
 
-    thread::sleep(SCAN_WAIT);
-
-    let results_out = wpa_cli(&["scan_results"])?;
-    let saved = list_saved_networks();
-    let status_after = get_status();
-
+fn parse_scan_results(
+    results_out: &str,
+    saved: &HashMap<String, (u32, bool)>,
+    status_after: &WifiStatus,
+) -> Vec<WifiNetwork> {
     let mut dedup: HashMap<String, (i32, bool)> = HashMap::new();
     for line in results_out.lines().skip(1) {
         let mut parts = line.splitn(5, '\t');
@@ -409,6 +441,57 @@ pub fn scan_networks() -> Result<Vec<WifiNetwork>, String> {
             .then_with(|| b.rssi.cmp(&a.rssi))
             .then_with(|| a.ssid.cmp(&b.ssid))
     });
+
+    networks
+}
+
+pub fn scan_networks() -> Result<Vec<WifiNetwork>, String> {
+    if is_wireless_enabled() == Some(false) {
+        return Err("Wi-Fi is turned off".to_string());
+    }
+
+    wait_for_ready()?;
+
+    let mut last_err: Option<String> = None;
+    let mut scan_started = false;
+    for attempt in 0..SCAN_RETRY_ATTEMPTS {
+        match wpa_cli(&["scan"]) {
+            Ok(out) => {
+                if out
+                    .lines()
+                    .any(|l| matches!(l.trim(), "OK" | "FAIL-BUSY"))
+                {
+                    scan_started = true;
+                    break;
+                }
+                last_err = Some("Wi-Fi scan failed".to_string());
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+        if attempt + 1 < SCAN_RETRY_ATTEMPTS {
+            thread::sleep(SCAN_RETRY_INTERVAL);
+        }
+    }
+    if !scan_started {
+        return Err(last_err.unwrap_or_else(|| "Wi-Fi scan failed".to_string()));
+    }
+
+    thread::sleep(SCAN_WAIT);
+
+    let results_out = wpa_cli(&["scan_results"])?;
+    let saved = list_saved_networks();
+    let status_after = get_status();
+    let mut networks = parse_scan_results(&results_out, &saved, &status_after);
+
+    if networks.is_empty() {
+        thread::sleep(SCAN_EMPTY_RETRY_WAIT);
+        if let Ok(retry_out) = wpa_cli(&["scan_results"]) {
+            let status_retry = get_status();
+            networks = parse_scan_results(&retry_out, &saved, &status_retry);
+        }
+    }
 
     eprintln!("[kr] wifi: scan found {} networks", networks.len());
     Ok(networks)
@@ -532,4 +615,21 @@ pub fn forget_network(id: u32) -> Result<(), String> {
     wpa_cli_expect_ok(&["remove_network", &id_str], "remove_network")?;
     let _ = wpa_cli(&["save_config"]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wpa_state_readiness() {
+        assert!(!is_wpa_state_ready(None));
+        assert!(!is_wpa_state_ready(Some("")));
+        assert!(!is_wpa_state_ready(Some("INTERFACE_DISABLED")));
+        assert!(!is_wpa_state_ready(Some("UNINITIALIZED")));
+        assert!(is_wpa_state_ready(Some("DISCONNECTED")));
+        assert!(is_wpa_state_ready(Some("INACTIVE")));
+        assert!(is_wpa_state_ready(Some("SCANNING")));
+        assert!(is_wpa_state_ready(Some("COMPLETED")));
+    }
 }

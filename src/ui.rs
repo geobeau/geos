@@ -316,7 +316,9 @@ pub enum LibraryAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     ToggleAutoDownload,
-    ToggleNightMode,
+    ToggleDarkMode,
+    LumDec,
+    LumInc,
     ToggleWifi,
     OpenWifi,
     TzDec,
@@ -371,7 +373,7 @@ pub enum ReaderAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderMenuAction {
     Library,
-    ToggleNight,
+    ToggleDark,
     FontDec,
     FontInc,
     LumDec,
@@ -397,11 +399,14 @@ pub enum SyncDialogAction {
 }
 
 pub const WIFI_VISIBLE_ROWS: usize = 8;
+pub const PROGRESS_BAR_W: i32 = 175;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuLayout {
     pub auto_dl_row: Rect,
-    pub night_mode_row: Rect,
+    pub dark_mode_row: Rect,
+    pub lum_dec_btn: Rect,
+    pub lum_inc_btn: Rect,
     pub wifi_toggle_btn: Rect,
     pub wifi_networks_btn: Rect,
     pub tz_dec_btn: Rect,
@@ -474,6 +479,7 @@ pub struct Ui {
     pub scroll_dn_btn: Rect,
     pub search_clear_btn: Rect,
     pub row_rects: Vec<(Rect, usize)>,
+    pub dark_mode: bool,
 }
 
 impl Ui {
@@ -566,7 +572,28 @@ impl Ui {
             scroll_dn_btn,
             search_clear_btn: Rect::default(),
             row_rects: Vec::new(),
+            dark_mode: false,
         }
+    }
+
+    pub fn bg(&self) -> u8 {
+        if self.dark_mode {
+            COLOR_BLACK
+        } else {
+            COLOR_WHITE
+        }
+    }
+
+    pub fn fg(&self) -> u8 {
+        if self.dark_mode {
+            COLOR_WHITE
+        } else {
+            COLOR_BLACK
+        }
+    }
+
+    pub fn progress_bar_width(&self) -> i32 {
+        7 * self.char_w + PROGRESS_BAR_W
     }
 
     /// Inner cover thumbnail dimensions (`449x459` at 1072x1448).
@@ -590,20 +617,11 @@ impl Ui {
         status: &SysStatus,
         sync_msg: Option<&str>,
     ) {
+        let (bg, fg) = (self.bg(), self.fg());
         let cy = self.top_h / 2;
-        // Double 2px white horizontal rule across screen width.
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(0, cy - 3, self.width, 2),
-            COLOR_WHITE,
-        );
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(0, cy + 1, self.width, 2),
-            COLOR_WHITE,
-        );
+        // Double 2px horizontal rule across screen width.
+        fill_rect(buf, stride, Rect::new(0, cy - 3, self.width, 2), fg);
+        fill_rect(buf, stride, Rect::new(0, cy + 1, self.width, 2), fg);
 
         enum Pill<'a> {
             Text(String),
@@ -661,18 +679,13 @@ impl Ui {
                 x
             };
             // Clear the double rule behind each pill with 8px horizontal padding.
-            fill_rect(
-                buf,
-                stride,
-                Rect::new(px - 8, ty, pw + 16, self.line_h),
-                COLOR_BLACK,
-            );
+            fill_rect(buf, stride, Rect::new(px - 8, ty, pw + 16, self.line_h), bg);
             match pill {
                 Pill::Text(s) => {
-                    self.font.draw_text(buf, stride, px, ty, s, COLOR_WHITE);
+                    self.font.draw_text(buf, stride, px, ty, s, fg);
                 }
                 Pill::Ref(s) => {
-                    self.font.draw_text(buf, stride, px, ty, s, COLOR_WHITE);
+                    self.font.draw_text(buf, stride, px, ty, s, fg);
                 }
                 Pill::Battery => {
                     draw_battery(
@@ -684,8 +697,8 @@ impl Ui {
                         batt_w,
                         batt_h,
                         status.battery,
-                        COLOR_BLACK,
-                        COLOR_WHITE,
+                        bg,
+                        fg,
                     );
                 }
             }
@@ -695,13 +708,14 @@ impl Ui {
 
     /// Draws a bordered box with a title inlaid across the top border (`0x283c64`).
     pub fn draw_box(&mut self, buf: &mut [u8], stride: usize, r: Rect, title: &str) {
-        draw_rect(buf, stride, r, COLOR_WHITE);
+        let (bg, fg) = (self.bg(), self.fg());
+        draw_rect(buf, stride, r, fg);
         if !title.is_empty() {
             let tx = r.x + self.char_w;
             let tw = title.chars().count() as i32 * self.char_w;
             let ty = r.y - self.line_h / 2 + 1;
-            fill_rect(buf, stride, Rect::new(tx, r.y, tw, 2), COLOR_BLACK);
-            self.font.draw_text(buf, stride, tx, ty, title, COLOR_WHITE);
+            fill_rect(buf, stride, Rect::new(tx, r.y, tw, 2), bg);
+            self.font.draw_text(buf, stride, tx, ty, title, fg);
         }
     }
 
@@ -714,20 +728,21 @@ impl Ui {
         label: &str,
         inverted: bool,
     ) {
+        let (base_bg, base_fg) = (self.bg(), self.fg());
         let (bg, fg) = if inverted {
-            (COLOR_WHITE, COLOR_BLACK)
+            (base_fg, base_bg)
         } else {
-            (COLOR_BLACK, COLOR_WHITE)
+            (base_bg, base_fg)
         };
         fill_rect(buf, stride, r, bg);
-        draw_rect(buf, stride, r, COLOR_WHITE);
+        draw_rect(buf, stride, r, base_fg);
         let tw = label.chars().count() as i32 * self.char_w;
         let tx = r.x + (r.w - tw) / 2;
         let ty = r.y + (r.h - self.line_h) / 2;
         self.font.draw_text(buf, stride, tx, ty, label, fg);
     }
 
-    /// Draws the TUI 20-segment progress bar `[████░░]  42%` (`0x281ff8`).
+    /// Draws the TUI progress bar `[████░░]  42%` (175px bar, 75% longer than original).
     pub fn draw_progress_bar(
         &mut self,
         buf: &mut [u8],
@@ -741,13 +756,12 @@ impl Ui {
         self.font.draw_text(buf, stride, x, y, "[", color);
 
         let bar_x = x + self.char_w;
-        let bar_w = 100;
+        let bar_w = PROGRESS_BAR_W;
         let bar_y0 = y + 6;
         let bar_y1 = y + self.line_h - 6;
         let bar_h = (bar_y1 - bar_y0).max(2);
 
-        let segs = ((pct as i32 * 20 + 50) / 100).clamp(0, 20);
-        let fill_w = segs * 5;
+        let fill_w = ((pct as i32 * bar_w + 50) / 100).clamp(0, bar_w);
         if fill_w > 0 {
             fill_rect(buf, stride, Rect::new(bar_x, bar_y0, fill_w, bar_h), color);
         }
@@ -796,6 +810,7 @@ impl Ui {
         visible: usize,
         scroll: usize,
     ) {
+        let fg = self.fg();
         let track_x = x + 7;
         let track_w = 18;
         let span = y_bot - y_top;
@@ -807,29 +822,19 @@ impl Ui {
         for dy in 0..14 {
             let w = ((dy * 18) / 14).max(2);
             let ax = track_x + (track_w - w) / 2;
-            fill_rect(
-                buf,
-                stride,
-                Rect::new(ax, y_top + 10 + dy, w, 1),
-                COLOR_WHITE,
-            );
+            fill_rect(buf, stride, Rect::new(ax, y_top + 10 + dy, w, 1), fg);
         }
 
         // Down arrow triangle inside bottom 32px
         for dy in 0..14 {
             let w = (((13 - dy) * 18) / 14).max(2);
             let ax = track_x + (track_w - w) / 2;
-            fill_rect(
-                buf,
-                stride,
-                Rect::new(ax, y_bot - 24 + dy, w, 1),
-                COLOR_WHITE,
-            );
+            fill_rect(buf, stride, Rect::new(ax, y_bot - 24 + dy, w, 1), fg);
         }
 
         // Outer track box between arrows
         let track_r = Rect::new(track_x, y_top + 36, track_w, span - 72);
-        draw_rect(buf, stride, track_r, COLOR_WHITE);
+        draw_rect(buf, stride, track_r, fg);
 
         let inner_h = (span - 80).max(16);
         let tot = total.max(1) as i32;
@@ -841,12 +846,7 @@ impl Ui {
         } else {
             y_top + 40
         };
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(x + 12, thumb_y, 10, thumb_h),
-            COLOR_WHITE,
-        );
+        fill_rect(buf, stride, Rect::new(x + 12, thumb_y, 10, thumb_h), fg);
     }
 
     const LIST_TEXT_INSET: i32 = 28;
@@ -980,7 +980,8 @@ impl Ui {
         dl_status: Option<u8>,
         sync_msg: Option<&str>,
     ) {
-        buf.fill(COLOR_BLACK);
+        let (bg, fg) = (self.bg(), self.fg());
+        buf.fill(bg);
         self.row_rects.clear();
         self.search_clear_btn = Rect::default();
 
@@ -1012,8 +1013,7 @@ impl Ui {
             } else {
                 "No books"
             };
-            self.font
-                .draw_text(buf, stride, row_x + 8, cur_y, msg, COLOR_WHITE);
+            self.font.draw_text(buf, stride, row_x + 8, cur_y, msg, fg);
         } else {
             let start = scroll.min(filtered.len());
             for (vis_offset, &book_idx) in filtered[start..].iter().enumerate() {
@@ -1030,9 +1030,9 @@ impl Ui {
                 let is_sel = list_pos == selected;
                 let row_rect = Rect::new(row_x, cur_y, row_w, draw_h);
                 if is_sel {
-                    fill_rect(buf, stride, row_rect, COLOR_WHITE);
+                    fill_rect(buf, stride, row_rect, fg);
                 }
-                let fg = if is_sel { COLOR_BLACK } else { COLOR_WHITE };
+                let row_fg = if is_sel { bg } else { fg };
 
                 let is_remote_only = book.remote.is_some();
                 let text_x = row_x + Self::LIST_TEXT_INSET;
@@ -1042,15 +1042,15 @@ impl Ui {
                     if li == 0 && is_remote_only {
                         let icon_s = self.remote_icon.to_string();
                         self.font
-                            .draw_text(buf, stride, row_x + 6, ty, &icon_s, fg);
+                            .draw_text(buf, stride, row_x + 6, ty, &icon_s, row_fg);
                     }
                     self.font
-                        .draw_text_spaced(buf, stride, text_x, ty, line, fg, title_adv);
+                        .draw_text_spaced(buf, stride, text_x, ty, line, row_fg, title_adv);
                     ty += self.line_h;
                 }
                 if let Some(ref author) = author_line {
                     self.font_small
-                        .draw_text(buf, stride, text_x, ty, author, fg);
+                        .draw_text(buf, stride, text_x, ty, author, row_fg);
                     ty += self.font_small.line_h;
                 }
 
@@ -1061,9 +1061,9 @@ impl Ui {
                         .map(|r| r.size as f64 / (1024.0 * 1024.0))
                         .unwrap_or(0.0);
                     let meta = format!("{} {:.1} MB", book.format.to_uppercase(), sz_mb);
-                    self.font.draw_text(buf, stride, text_x, ty, &meta, fg);
+                    self.font.draw_text(buf, stride, text_x, ty, &meta, row_fg);
                 } else {
-                    self.draw_progress_bar(buf, stride, text_x, ty, book.percent, fg);
+                    self.draw_progress_bar(buf, stride, text_x, ty, book.percent, row_fg);
                 }
 
                 self.row_rects.push((row_rect, list_pos));
@@ -1076,17 +1076,12 @@ impl Ui {
             let sb_y = self.list_bottom - self.line_h - 10;
             let sb_rect = Rect::new(row_x, sb_y, row_w, self.line_h + 6);
             self.search_clear_btn = sb_rect;
-            fill_rect(
-                buf,
-                stride,
-                Rect::new(row_x, sb_y - 4, row_w, 2),
-                COLOR_WHITE,
-            );
+            fill_rect(buf, stride, Rect::new(row_x, sb_y - 4, row_w, 2), fg);
             let max_q = ((row_w / self.char_w) - 12).max(1) as usize;
             let q_trunc = truncate_text(search, max_q);
             let label = format!(" Search: {} [X]", q_trunc);
             self.font
-                .draw_text(buf, stride, row_x + 4, sb_y + 2, &label, COLOR_WHITE);
+                .draw_text(buf, stride, row_x + 4, sb_y + 2, &label, fg);
         }
 
         // Scrollbar strip between left list box and right preview pane
@@ -1111,7 +1106,7 @@ impl Ui {
         self.draw_box(buf, stride, preview_box, " Book Preview ");
 
         // Cover frame
-        draw_rect(buf, stride, self.cover_box, COLOR_WHITE);
+        draw_rect(buf, stride, self.cover_box, fg);
         let (cw, ch) = self.cover_size();
         if let Some(raw) = cover {
             if raw.len() == cw * ch {
@@ -1140,6 +1135,7 @@ impl Ui {
             let meta_max_y = self.open_btn.y - 12;
             let meta_cols = ((self.right_w - 32) / self.char_w).max(1) as usize;
             let val_cols = meta_cols.saturating_sub(10).max(4);
+            let preview_inner_right = self.left_w - 8 + self.right_w - 16;
 
             // Title
             let t_lines = wrap_text(&book.title, val_cols, 3);
@@ -1148,11 +1144,10 @@ impl Ui {
                     break;
                 }
                 if i == 0 {
-                    self.font
-                        .draw_text(buf, stride, mx, my, "Title:", COLOR_WHITE);
+                    self.font.draw_text(buf, stride, mx, my, "Title:", fg);
                 }
                 self.font
-                    .draw_text(buf, stride, mx + 10 * self.char_w, my, line, COLOR_WHITE);
+                    .draw_text(buf, stride, mx + 10 * self.char_w, my, line, fg);
                 my += self.line_h;
             }
 
@@ -1164,68 +1159,50 @@ impl Ui {
                         break;
                     }
                     if i == 0 {
-                        self.font
-                            .draw_text(buf, stride, mx, my, "Author:", COLOR_WHITE);
+                        self.font.draw_text(buf, stride, mx, my, "Author:", fg);
                     }
                     self.font
-                        .draw_text(buf, stride, mx + 10 * self.char_w, my, line, COLOR_WHITE);
+                        .draw_text(buf, stride, mx + 10 * self.char_w, my, line, fg);
                     my += self.line_h;
                 }
             }
 
             // Format
             if my + self.line_h <= meta_max_y {
-                self.font
-                    .draw_text(buf, stride, mx, my, "Format:", COLOR_WHITE);
+                self.font.draw_text(buf, stride, mx, my, "Format:", fg);
                 let fmt_upper = book.format.to_uppercase();
-                self.font.draw_text(
-                    buf,
-                    stride,
-                    mx + 10 * self.char_w,
-                    my,
-                    &fmt_upper,
-                    COLOR_WHITE,
-                );
+                self.font
+                    .draw_text(buf, stride, mx + 10 * self.char_w, my, &fmt_upper, fg);
                 my += self.line_h;
             }
 
-            // Size (for remote books) or Pages
+            // Size (for remote books)
             if my + self.line_h <= meta_max_y {
                 if let Some(ref rem) = book.remote {
                     let sz_mb = rem.size as f64 / (1024.0 * 1024.0);
                     let sz_str = format!("{:.1} MB", sz_mb);
+                    self.font.draw_text(buf, stride, mx, my, "Size:", fg);
                     self.font
-                        .draw_text(buf, stride, mx, my, "Size:", COLOR_WHITE);
-                    self.font.draw_text(
-                        buf,
-                        stride,
-                        mx + 10 * self.char_w,
-                        my,
-                        &sz_str,
-                        COLOR_WHITE,
-                    );
+                        .draw_text(buf, stride, mx + 10 * self.char_w, my, &sz_str, fg);
                     my += self.line_h;
                 }
             }
 
-            // Progress
+            // Progress (wrap gauge to next line if inline would overflow Book Preview box)
             if my + self.line_h <= meta_max_y {
-                self.font
-                    .draw_text(buf, stride, mx, my, "Progress:", COLOR_WHITE);
-                self.draw_progress_bar(
-                    buf,
-                    stride,
-                    mx + 10 * self.char_w,
-                    my,
-                    book.percent,
-                    COLOR_WHITE,
-                );
+                self.font.draw_text(buf, stride, mx, my, "Progress:", fg);
+                let bar_x_inline = mx + 10 * self.char_w;
+                if bar_x_inline + self.progress_bar_width() <= preview_inner_right {
+                    self.draw_progress_bar(buf, stride, bar_x_inline, my, book.percent, fg);
+                } else if my + 2 * self.line_h <= meta_max_y {
+                    self.draw_progress_bar(buf, stride, mx, my + self.line_h, book.percent, fg);
+                }
             }
 
             // Primary Open / Download button (`0x284ec8`)
             self.draw_open_button(buf, stride, book, dl_status);
         } else {
-            draw_rect(buf, stride, self.open_btn, COLOR_WHITE);
+            draw_rect(buf, stride, self.open_btn, fg);
         }
 
         // Right Bottom: Actions box + 3 buttons (`Sync`, `Search`, `Menu`)
@@ -1236,11 +1213,12 @@ impl Ui {
     }
 
     fn draw_no_cover(&mut self, buf: &mut [u8], stride: usize) {
+        let fg = self.fg();
         let label = "no cover";
         let tw = label.chars().count() as i32 * self.char_w;
         let tx = self.cover_box.x + (self.cover_box.w - tw) / 2;
         let ty = self.cover_box.y + (self.cover_box.h - self.line_h) / 2;
-        self.font.draw_text(buf, stride, tx, ty, label, COLOR_WHITE);
+        self.font.draw_text(buf, stride, tx, ty, label, fg);
     }
 
     fn draw_open_button(
@@ -1250,8 +1228,9 @@ impl Ui {
         book: &Book,
         dl_status: Option<u8>,
     ) {
-        fill_rect(buf, stride, self.open_btn, COLOR_BLACK);
-        draw_rect(buf, stride, self.open_btn, COLOR_WHITE);
+        let (bg, fg) = (self.bg(), self.fg());
+        fill_rect(buf, stride, self.open_btn, bg);
+        draw_rect(buf, stride, self.open_btn, fg);
 
         if let Some(pct) = dl_status {
             let pct = pct.min(100);
@@ -1259,25 +1238,20 @@ impl Ui {
             let bar_w = (self.open_btn.w - 5 * self.char_w - 28).max(40);
             let bar_h = self.line_h - 4;
             let bar_y = self.open_btn.y + (self.open_btn.h - bar_h) / 2;
-            draw_rect(
-                buf,
-                stride,
-                Rect::new(bar_x, bar_y, bar_w, bar_h),
-                COLOR_WHITE,
-            );
+            draw_rect(buf, stride, Rect::new(bar_x, bar_y, bar_w, bar_h), fg);
             let fill_w = ((bar_w - 8) * pct as i32) / 100;
             if fill_w > 0 {
                 fill_rect(
                     buf,
                     stride,
                     Rect::new(bar_x + 4, bar_y + 4, fill_w, bar_h - 8),
-                    COLOR_WHITE,
+                    fg,
                 );
             }
             let txt = format!("{:>3}%", pct);
             let tx = bar_x + bar_w + 10;
             let ty = self.open_btn.y + (self.open_btn.h - self.line_h) / 2;
-            self.font.draw_text(buf, stride, tx, ty, &txt, COLOR_WHITE);
+            self.font.draw_text(buf, stride, tx, ty, &txt, fg);
         } else {
             let label = if book.remote.is_some() {
                 "Download"
@@ -1287,7 +1261,7 @@ impl Ui {
             let tw = label.chars().count() as i32 * self.char_w;
             let tx = self.open_btn.x + (self.open_btn.w - tw) / 2;
             let ty = self.open_btn.y + (self.open_btn.h - self.line_h) / 2;
-            self.font.draw_text(buf, stride, tx, ty, label, COLOR_WHITE);
+            self.font.draw_text(buf, stride, tx, ty, label, fg);
         }
     }
 
@@ -1331,29 +1305,33 @@ impl Ui {
         let btn_x = box_x + 16; // 40
         let btn_w = box_w - 32; // 992
         let btn_h = 92;
+        let half_w = (btn_w - 16) / 2; // 488
 
         // Section 1: BookOrbit (`y = 84..232`)
         let auto_dl_row = Rect::new(btn_x, 118, btn_w, btn_h);
-        // Section 2: Appearance (`y = 256..404`)
-        let night_mode_row = Rect::new(btn_x, 290, btn_w, btn_h);
-        // Section 3: Network & Time (`y = 428..688`)
-        let half_w = (btn_w - 16) / 2; // 488
-        let wifi_toggle_btn = Rect::new(btn_x, 462, half_w, btn_h);
-        let wifi_networks_btn = Rect::new(btn_x + half_w + 16, 462, btn_w - half_w - 16, btn_h);
+        // Section 2: Appearance (`y = 256..516`)
+        let dark_mode_row = Rect::new(btn_x, 290, btn_w, btn_h);
+        let lum_dec_btn = Rect::new(btn_x, 398, half_w, btn_h);
+        let lum_inc_btn = Rect::new(btn_x + half_w + 16, 398, btn_w - half_w - 16, btn_h);
+        // Section 3: Network & Time (`y = 540..800`)
+        let wifi_toggle_btn = Rect::new(btn_x, 574, half_w, btn_h);
+        let wifi_networks_btn = Rect::new(btn_x + half_w + 16, 574, btn_w - half_w - 16, btn_h);
         let step_w = 120;
-        let tz_dec_btn = Rect::new(btn_x, 570, step_w, btn_h);
-        let tz_reset_btn = Rect::new(btn_x + step_w + 16, 570, btn_w - 2 * (step_w + 16), btn_h);
-        let tz_inc_btn = Rect::new(btn_x + btn_w - step_w, 570, step_w, btn_h);
-        // Section 4: System / OTA Update (`y = 712..860`)
-        let update_btn = Rect::new(btn_x, 746, btn_w, btn_h);
-        // Section 5: Beta / Surprise (`y = 884..1032`)
-        let surprise_btn = Rect::new(btn_x, 918, btn_w, btn_h);
+        let tz_dec_btn = Rect::new(btn_x, 682, step_w, btn_h);
+        let tz_reset_btn = Rect::new(btn_x + step_w + 16, 682, btn_w - 2 * (step_w + 16), btn_h);
+        let tz_inc_btn = Rect::new(btn_x + btn_w - step_w, 682, step_w, btn_h);
+        // Section 4: System / OTA Update (`y = 824..972`)
+        let update_btn = Rect::new(btn_x, 858, btn_w, btn_h);
+        // Section 5: Beta / Surprise (`y = 996..1144`)
+        let surprise_btn = Rect::new(btn_x, 1030, btn_w, btn_h);
         // Bottom Back button (`y = 1332..1424`)
         let back_btn = Rect::new(box_x, self.height - 116, box_w, btn_h);
 
         MenuLayout {
             auto_dl_row,
-            night_mode_row,
+            dark_mode_row,
+            lum_dec_btn,
+            lum_inc_btn,
             wifi_toggle_btn,
             wifi_networks_btn,
             tz_dec_btn,
@@ -1373,42 +1351,22 @@ impl Ui {
         title: &str,
         status: &SysStatus,
     ) {
+        let (bg, fg) = (self.bg(), self.fg());
         let cy = self.top_h / 2;
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(0, cy - 3, self.width, 2),
-            COLOR_WHITE,
-        );
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(0, cy + 1, self.width, 2),
-            COLOR_WHITE,
-        );
+        fill_rect(buf, stride, Rect::new(0, cy - 3, self.width, 2), fg);
+        fill_rect(buf, stride, Rect::new(0, cy + 1, self.width, 2), fg);
 
         let ty = (self.top_h - self.line_h) / 2;
         let tw = title.chars().count() as i32 * self.char_w;
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(16, ty, tw + 16, self.line_h),
-            COLOR_BLACK,
-        );
-        self.font.draw_text(buf, stride, 24, ty, title, COLOR_WHITE);
+        fill_rect(buf, stride, Rect::new(16, ty, tw + 16, self.line_h), bg);
+        self.font.draw_text(buf, stride, 24, ty, title, fg);
 
         // Right-aligned [X]
         let quit_txt = "[X]";
         let qw = quit_txt.chars().count() as i32 * self.char_w;
         let qx = self.width - qw - 24;
-        fill_rect(
-            buf,
-            stride,
-            Rect::new(qx - 8, ty, qw + 16, self.line_h),
-            COLOR_BLACK,
-        );
-        self.font
-            .draw_text(buf, stride, qx, ty, quit_txt, COLOR_WHITE);
+        fill_rect(buf, stride, Rect::new(qx - 8, ty, qw + 16, self.line_h), bg);
+        self.font.draw_text(buf, stride, qx, ty, quit_txt, fg);
 
         // Battery icon to the left of [X]
         let batt_w = (7 * self.char_w) / 2;
@@ -1418,7 +1376,7 @@ impl Ui {
             buf,
             stride,
             Rect::new(bx - 8, ty, batt_w + 21, self.line_h),
-            COLOR_BLACK,
+            bg,
         );
         draw_battery(
             buf,
@@ -1429,22 +1387,16 @@ impl Ui {
             batt_w,
             batt_h,
             status.battery,
-            COLOR_BLACK,
-            COLOR_WHITE,
+            bg,
+            fg,
         );
 
         // Clock pill to the left of battery
         let cw = status.time.chars().count() as i32 * self.char_w;
         let cx = bx - cw - 36;
         if cx > 36 + tw {
-            fill_rect(
-                buf,
-                stride,
-                Rect::new(cx - 8, ty, cw + 16, self.line_h),
-                COLOR_BLACK,
-            );
-            self.font
-                .draw_text(buf, stride, cx, ty, &status.time, COLOR_WHITE);
+            fill_rect(buf, stride, Rect::new(cx - 8, ty, cw + 16, self.line_h), bg);
+            self.font.draw_text(buf, stride, cx, ty, &status.time, fg);
         }
     }
 
@@ -1455,12 +1407,15 @@ impl Ui {
         buf: &mut [u8],
         stride: usize,
         auto_download: bool,
-        night_mode: bool,
+        dark_mode: bool,
+        frontlight: Option<(i32, i32)>,
         wifi_enabled: bool,
         tz_offset: Option<i32>,
         status: &SysStatus,
     ) -> MenuLayout {
-        buf.fill(COLOR_BLACK);
+        self.dark_mode = dark_mode;
+        let (bg, fg) = (self.bg(), self.fg());
+        buf.fill(bg);
         self.draw_subscreen_header(buf, stride, " Menu ", status);
 
         let layout = self.menu_layout();
@@ -1470,14 +1425,14 @@ impl Ui {
         // Section 1: BookOrbit (`y = 84..232`)
         let bo_box = Rect::new(box_x, 84, box_w, 148);
         self.draw_box(buf, stride, bo_box, " BookOrbit ");
-        draw_rect(buf, stride, layout.auto_dl_row, COLOR_WHITE);
+        draw_rect(buf, stride, layout.auto_dl_row, fg);
 
         let toggle_str = if auto_download { "[ON]" } else { "[OFF]" };
         let toggle_w = toggle_str.chars().count() as i32 * self.char_w;
         let toggle_x = layout.auto_dl_row.x + layout.auto_dl_row.w - toggle_w - 20;
         let toggle_y = layout.auto_dl_row.y + (layout.auto_dl_row.h - self.line_h) / 2;
         self.font
-            .draw_text(buf, stride, toggle_x, toggle_y, toggle_str, COLOR_WHITE);
+            .draw_text(buf, stride, toggle_x, toggle_y, toggle_str, fg);
 
         let label_max_cols = ((toggle_x - layout.auto_dl_row.x - 32) / self.char_w).max(8) as usize;
         let dl_lines = wrap_text(
@@ -1488,42 +1443,42 @@ impl Ui {
         let block_h = dl_lines.len() as i32 * self.line_h;
         let mut ly = layout.auto_dl_row.y + (layout.auto_dl_row.h - block_h) / 2;
         for line in &dl_lines {
-            self.font.draw_text(
-                buf,
-                stride,
-                layout.auto_dl_row.x + 20,
-                ly,
-                line,
-                COLOR_WHITE,
-            );
+            self.font
+                .draw_text(buf, stride, layout.auto_dl_row.x + 20, ly, line, fg);
             ly += self.line_h;
         }
 
-        // Section 2: Appearance (`y = 256..404`)
-        let app_box = Rect::new(box_x, 256, box_w, 148);
-        self.draw_box(buf, stride, app_box, " Appearance ");
-        draw_rect(buf, stride, layout.night_mode_row, COLOR_WHITE);
-        let nm_toggle = if night_mode { "[ON]" } else { "[OFF]" };
-        let nm_tw = nm_toggle.chars().count() as i32 * self.char_w;
-        let nm_tx = layout.night_mode_row.x + layout.night_mode_row.w - nm_tw - 20;
-        let nm_y = layout.night_mode_row.y + (layout.night_mode_row.h - self.line_h) / 2;
+        // Section 2: Appearance (`y = 256..516`)
+        let app_box = Rect::new(box_x, 256, box_w, 260);
+        let app_title = match frontlight {
+            Some((cur, max)) => format!(" Appearance (Lum {}/{}) ", cur, max),
+            None => " Appearance ".to_string(),
+        };
+        self.draw_box(buf, stride, app_box, &app_title);
+        draw_rect(buf, stride, layout.dark_mode_row, fg);
+        let dm_toggle = if dark_mode { "[ON]" } else { "[OFF]" };
+        let dm_tw = dm_toggle.chars().count() as i32 * self.char_w;
+        let dm_tx = layout.dark_mode_row.x + layout.dark_mode_row.w - dm_tw - 20;
+        let dm_y = layout.dark_mode_row.y + (layout.dark_mode_row.h - self.line_h) / 2;
         self.font
-            .draw_text(buf, stride, nm_tx, nm_y, nm_toggle, COLOR_WHITE);
+            .draw_text(buf, stride, dm_tx, dm_y, dm_toggle, fg);
         self.font.draw_text(
             buf,
             stride,
-            layout.night_mode_row.x + 20,
-            nm_y,
-            "Night mode",
-            COLOR_WHITE,
+            layout.dark_mode_row.x + 20,
+            dm_y,
+            "Dark mode",
+            fg,
         );
+        self.draw_button(buf, stride, layout.lum_dec_btn, "Lum-", false);
+        self.draw_button(buf, stride, layout.lum_inc_btn, "Lum+", false);
 
-        // Section 3: Network & Time (`y = 428..688`)
-        let nt_box = Rect::new(box_x, 428, box_w, 260);
+        // Section 3: Network & Time (`y = 540..800`)
+        let nt_box = Rect::new(box_x, 540, box_w, 260);
         self.draw_box(buf, stride, nt_box, " Network & Time ");
 
         // Row 1: Wi-Fi toggle + Networks >
-        draw_rect(buf, stride, layout.wifi_toggle_btn, COLOR_WHITE);
+        draw_rect(buf, stride, layout.wifi_toggle_btn, fg);
         let wt_y = layout.wifi_toggle_btn.y + (layout.wifi_toggle_btn.h - self.line_h) / 2;
         self.font.draw_text(
             buf,
@@ -1531,7 +1486,7 @@ impl Ui {
             layout.wifi_toggle_btn.x + 20,
             wt_y,
             "Wi-Fi",
-            COLOR_WHITE,
+            fg,
         );
         let wf_state = if wifi_enabled { "[ON]" } else { "[OFF]" };
         let wf_sw = wf_state.chars().count() as i32 * self.char_w;
@@ -1541,10 +1496,10 @@ impl Ui {
             layout.wifi_toggle_btn.x + layout.wifi_toggle_btn.w - wf_sw - 20,
             wt_y,
             wf_state,
-            COLOR_WHITE,
+            fg,
         );
 
-        draw_rect(buf, stride, layout.wifi_networks_btn, COLOR_WHITE);
+        draw_rect(buf, stride, layout.wifi_networks_btn, fg);
         let wn_y = layout.wifi_networks_btn.y + (layout.wifi_networks_btn.h - self.line_h) / 2;
         self.font.draw_text(
             buf,
@@ -1552,7 +1507,7 @@ impl Ui {
             layout.wifi_networks_btn.x + 20,
             wn_y,
             "Networks",
-            COLOR_WHITE,
+            fg,
         );
         self.font.draw_text(
             buf,
@@ -1560,7 +1515,7 @@ impl Ui {
             layout.wifi_networks_btn.x + layout.wifi_networks_btn.w - self.char_w - 20,
             wn_y,
             ">",
-            COLOR_WHITE,
+            fg,
         );
 
         // Row 2: Timezone [-]  [Timezone: Auto / UTC+1]  [+]
@@ -1569,10 +1524,10 @@ impl Ui {
         self.draw_button(buf, stride, layout.tz_reset_btn, &tz_label, false);
         self.draw_button(buf, stride, layout.tz_inc_btn, "[+]", false);
 
-        // Section 4: System (OTA Update button, `y = 712..860`)
-        let sys_box = Rect::new(box_x, 712, box_w, 148);
+        // Section 4: System (OTA Update button, `y = 824..972`)
+        let sys_box = Rect::new(box_x, 824, box_w, 148);
         self.draw_box(buf, stride, sys_box, " System ");
-        draw_rect(buf, stride, layout.update_btn, COLOR_WHITE);
+        draw_rect(buf, stride, layout.update_btn, fg);
         let uy = layout.update_btn.y + (layout.update_btn.h - self.line_h) / 2;
         self.font.draw_text(
             buf,
@@ -1580,7 +1535,7 @@ impl Ui {
             layout.update_btn.x + 20,
             uy,
             "Update GeOS",
-            COLOR_WHITE,
+            fg,
         );
         let ver_badge = format!("v{} >", env!("CARGO_PKG_VERSION"));
         let vw = ver_badge.chars().count() as i32 * self.char_w;
@@ -1590,13 +1545,13 @@ impl Ui {
             layout.update_btn.x + layout.update_btn.w - vw - 20,
             uy,
             &ver_badge,
-            COLOR_WHITE,
+            fg,
         );
 
-        // Section 5: Beta (Anki flashcard launcher, `y = 884..1032`)
-        let beta_box = Rect::new(box_x, 884, box_w, 148);
+        // Section 5: Beta (Anki flashcard launcher, `y = 996..1144`)
+        let beta_box = Rect::new(box_x, 996, box_w, 148);
         self.draw_box(buf, stride, beta_box, " Beta ");
-        draw_rect(buf, stride, layout.surprise_btn, COLOR_WHITE);
+        draw_rect(buf, stride, layout.surprise_btn, fg);
         let sy = layout.surprise_btn.y + (layout.surprise_btn.h - self.line_h) / 2;
         self.font.draw_text(
             buf,
@@ -1604,7 +1559,7 @@ impl Ui {
             layout.surprise_btn.x + 20,
             sy,
             "Open surprise",
-            COLOR_WHITE,
+            fg,
         );
         self.font.draw_text(
             buf,
@@ -1612,7 +1567,7 @@ impl Ui {
             layout.surprise_btn.x + layout.surprise_btn.w - self.char_w - 20,
             sy,
             ">",
-            COLOR_WHITE,
+            fg,
         );
 
         // Bottom Back button
@@ -1628,8 +1583,14 @@ impl Ui {
         if layout.auto_dl_row.contains(x, y) {
             return MenuAction::ToggleAutoDownload;
         }
-        if layout.night_mode_row.contains(x, y) {
-            return MenuAction::ToggleNightMode;
+        if layout.dark_mode_row.contains(x, y) {
+            return MenuAction::ToggleDarkMode;
+        }
+        if layout.lum_dec_btn.contains(x, y) {
+            return MenuAction::LumDec;
+        }
+        if layout.lum_inc_btn.contains(x, y) {
+            return MenuAction::LumInc;
         }
         if layout.wifi_toggle_btn.contains(x, y) {
             return MenuAction::ToggleWifi;
@@ -1668,7 +1629,8 @@ impl Ui {
         scroll: usize,
         status: &SysStatus,
     ) -> WifiLayout {
-        buf.fill(COLOR_BLACK);
+        let (bg, fg) = (self.bg(), self.fg());
+        buf.fill(bg);
         self.draw_subscreen_header(buf, stride, " Wi-Fi ", status);
 
         let box_x = 24;
@@ -1691,7 +1653,7 @@ impl Ui {
         let max_status_cols = ((box_w - 40) / self.char_w).max(8) as usize;
         let status_trunc = truncate_text(&status_line, max_status_cols);
         self.font
-            .draw_text(buf, stride, box_x + 20, 122, &status_trunc, COLOR_WHITE);
+            .draw_text(buf, stride, box_x + 20, 122, &status_trunc, fg);
 
         // Action row (`y = 212..304`, `h = 92`)
         let half_w = (box_w - 16) / 2; // 504
@@ -1738,14 +1700,8 @@ impl Ui {
         let mut row_rects = Vec::new();
 
         if !wifi_status.enabled {
-            self.font.draw_text(
-                buf,
-                stride,
-                row_x + 12,
-                390,
-                "Wi-Fi is turned off",
-                COLOR_WHITE,
-            );
+            self.font
+                .draw_text(buf, stride, row_x + 12, 390, "Wi-Fi is turned off", fg);
         } else if networks.is_empty() {
             self.font.draw_text(
                 buf,
@@ -1753,7 +1709,7 @@ impl Ui {
                 row_x + 12,
                 390,
                 "No networks found - tap Scan",
-                COLOR_WHITE,
+                fg,
             );
         } else {
             let start = scroll.min(networks.len().saturating_sub(1));
@@ -1763,13 +1719,9 @@ impl Ui {
             for (offset, net) in networks[start..end].iter().enumerate() {
                 let net_idx = start + offset;
                 let r = Rect::new(row_x, cur_y, row_w, row_h);
-                let (bg, fg) = if net.active {
-                    (COLOR_WHITE, COLOR_BLACK)
-                } else {
-                    (COLOR_BLACK, COLOR_WHITE)
-                };
-                fill_rect(buf, stride, r, bg);
-                draw_rect(buf, stride, r, COLOR_WHITE);
+                let (row_bg, row_fg) = if net.active { (fg, bg) } else { (bg, fg) };
+                fill_rect(buf, stride, r, row_bg);
+                draw_rect(buf, stride, r, fg);
 
                 // Signal bars (1..=4 vertical bars on left)
                 let bars = crate::wifi::signal_bars(net.rssi) as i32;
@@ -1780,9 +1732,9 @@ impl Ui {
                     let bx = bar_base_x + b * 9;
                     let br = Rect::new(bx, bar_bottom - bh, 6, bh);
                     if b < bars {
-                        fill_rect(buf, stride, br, fg);
+                        fill_rect(buf, stride, br, row_fg);
                     } else {
-                        draw_rect(buf, stride, br, fg);
+                        draw_rect(buf, stride, br, row_fg);
                     }
                 }
 
@@ -1800,14 +1752,14 @@ impl Ui {
                 let badge_x = r.x + r.w - badge_w - 16;
                 let text_y = r.y + (r.h - self.line_h) / 2;
                 self.font
-                    .draw_text(buf, stride, badge_x, text_y, &right_badge, fg);
+                    .draw_text(buf, stride, badge_x, text_y, &right_badge, row_fg);
 
                 // SSID between signal bars and right badges
                 let ssid_x = bar_base_x + 44;
                 let ssid_max_cols = ((badge_x - ssid_x - 16) / self.char_w).max(4) as usize;
                 let ssid_txt = truncate_text(&net.ssid, ssid_max_cols);
                 self.font
-                    .draw_text(buf, stride, ssid_x, text_y, &ssid_txt, fg);
+                    .draw_text(buf, stride, ssid_x, text_y, &ssid_txt, row_fg);
 
                 row_rects.push((r, net_idx));
                 cur_y += row_h + row_gap;
@@ -1882,19 +1834,20 @@ impl Ui {
         mode: KeyboardMode,
         mask: bool,
     ) -> KeyboardLayout {
+        let (bg, fg) = (self.bg(), self.fg());
         let panel_w = self.width - 16; // 1056
         let panel_h = self.line_h * 2 + 560; // 640
         let panel_x = 8;
         let panel_y = (self.height - panel_h) / 2;
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
-        fill_rect(buf, stride, panel, COLOR_BLACK);
-        draw_rect(buf, stride, panel, COLOR_WHITE);
+        fill_rect(buf, stride, panel, bg);
+        draw_rect(buf, stride, panel, fg);
         draw_rect(
             buf,
             stride,
             Rect::new(panel_x + 6, panel_y + 6, panel_w - 12, panel_h - 12),
-            COLOR_WHITE,
+            fg,
         );
 
         // Title + Input line
@@ -1902,11 +1855,11 @@ impl Ui {
         let max_t = ((panel_w - 56) / self.char_w).max(4) as usize;
         let title_trunc = truncate_text(title, max_t);
         self.font
-            .draw_text(buf, stride, 36, title_y, &title_trunc, COLOR_WHITE);
+            .draw_text(buf, stride, 36, title_y, &title_trunc, fg);
 
         let input_y = title_y + self.line_h + 10;
         let input_rect = Rect::new(36, input_y, panel_w - 56, self.line_h + 16);
-        draw_rect(buf, stride, input_rect, COLOR_WHITE);
+        draw_rect(buf, stride, input_rect, fg);
         let max_q = ((input_rect.w - 24) / self.char_w).max(1) as usize;
         let visible_text = if mask {
             let n = text.chars().count();
@@ -1928,7 +1881,7 @@ impl Ui {
             input_rect.x + 12,
             input_rect.y + 8,
             &visible_text,
-            COLOR_WHITE,
+            fg,
         );
 
         // 4 key rows: key size 94x90, stride 100
@@ -1956,12 +1909,12 @@ impl Ui {
             let ry = start_y + ri as i32 * key_step_y;
             for (ci, ch) in row_str.chars().enumerate() {
                 let kr = Rect::new(rx0 + ci as i32 * key_step_x, ry, key_w, key_h);
-                draw_rect(buf, stride, kr, COLOR_WHITE);
+                draw_rect(buf, stride, kr, fg);
                 let mut sbuf = [0u8; 4];
                 let s = ch.encode_utf8(&mut sbuf);
                 let tx = kr.x + (kr.w - self.char_w) / 2;
                 let ty = kr.y + (kr.h - self.line_h) / 2;
-                self.font.draw_text(buf, stride, tx, ty, s, COLOR_WHITE);
+                self.font.draw_text(buf, stride, tx, ty, s, fg);
                 keys.push((kr, ch));
             }
         }
@@ -2051,6 +2004,7 @@ impl Ui {
 
     /// Renders a centered double-bordered modal toast message (`0x2974c4`).
     pub fn draw_toast(&mut self, buf: &mut [u8], stride: usize, msg: &str) -> Rect {
+        let (bg, fg) = (self.bg(), self.fg());
         let lines = wrap_text(msg, 28, 2);
         let box_w = 28 * self.char_w + 56;
         let box_h = (lines.len().max(1) as i32) * self.line_h + 56;
@@ -2058,23 +2012,92 @@ impl Ui {
         let by = (self.height - box_h) / 2;
         let r = Rect::new(bx, by, box_w, box_h);
 
-        fill_rect(buf, stride, r, COLOR_BLACK);
-        draw_rect(buf, stride, r, COLOR_WHITE);
+        fill_rect(buf, stride, r, bg);
+        draw_rect(buf, stride, r, fg);
         draw_rect(
             buf,
             stride,
             Rect::new(bx + 6, by + 6, box_w - 12, box_h - 12),
-            COLOR_WHITE,
+            fg,
         );
 
         let mut ty = by + 28;
         for line in &lines {
             let tw = line.chars().count() as i32 * self.char_w;
             let tx = bx + (box_w - tw) / 2;
-            self.font.draw_text(buf, stride, tx, ty, line, COLOR_WHITE);
+            self.font.draw_text(buf, stride, tx, ty, line, fg);
             ty += self.line_h;
         }
         r
+    }
+
+    /// Renders a clean full-screen sleep fallback card when no book cover image is available.
+    pub fn draw_sleep_fallback(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        title: &str,
+        author: &str,
+    ) {
+        let (bg, fg) = (self.bg(), self.fg());
+        buf.fill(bg);
+        let pad = 64;
+        let outer = Rect::new(pad, pad, self.width - 2 * pad, self.height - 2 * pad);
+        draw_rect(buf, stride, outer, fg);
+        draw_rect(
+            buf,
+            stride,
+            Rect::new(
+                outer.x + 8,
+                outer.y + 8,
+                outer.w - 16,
+                outer.h - 16,
+            ),
+            fg,
+        );
+
+        let title_cols = ((outer.w - 96) / self.font_big.char_w.max(1)).max(6) as usize;
+        let title_lines = if title.is_empty() {
+            vec!["GeOS".to_string()]
+        } else {
+            wrap_text(title, title_cols, 5)
+        };
+        let author_cols = ((outer.w - 96) / self.char_w.max(1)).max(8) as usize;
+        let author_lines = if author.is_empty() {
+            Vec::new()
+        } else {
+            wrap_text(author, author_cols, 2)
+        };
+
+        let block_h = title_lines.len() as i32 * self.font_big.line_h
+            + if author_lines.is_empty() {
+                0
+            } else {
+                24 + author_lines.len() as i32 * self.line_h
+            };
+        let mut y = outer.y + (outer.h - block_h) / 2;
+
+        for line in &title_lines {
+            let tw = line.chars().count() as i32 * self.font_big.char_w;
+            let tx = outer.x + (outer.w - tw) / 2;
+            self.font_big.draw_text(buf, stride, tx, y, line, fg);
+            y += self.font_big.line_h;
+        }
+        if !author_lines.is_empty() {
+            y += 24;
+            for line in &author_lines {
+                let tw = line.chars().count() as i32 * self.char_w;
+                let tx = outer.x + (outer.w - tw) / 2;
+                self.font.draw_text(buf, stride, tx, y, line, fg);
+                y += self.line_h;
+            }
+        }
+
+        let badge = "Sleeping";
+        let bw = badge.chars().count() as i32 * self.char_w;
+        let bx = outer.x + (outer.w - bw) / 2;
+        let by = outer.y + outer.h - self.line_h - 48;
+        self.font.draw_text(buf, stride, bx, by, badge, fg);
     }
 }
 
@@ -2263,10 +2286,10 @@ impl ReaderUi {
             fg,
         );
 
-        let night_label = if night { "Light" } else { "Night" };
+        let dark_label = if night { "Light" } else { "Dark" };
         let buttons = [
             (self.btn_close, "Close book"),
-            (self.btn_night, night_label),
+            (self.btn_night, dark_label),
             (self.btn_font_dec, "A-"),
             (self.btn_font_inc, "A+"),
             (self.btn_lum_dec, "Lum-"),
@@ -2288,7 +2311,7 @@ impl ReaderUi {
             return ReaderMenuAction::Library;
         }
         if self.btn_night.contains(x, y) {
-            return ReaderMenuAction::ToggleNight;
+            return ReaderMenuAction::ToggleDark;
         }
         if self.btn_font_dec.contains(x, y) {
             return ReaderMenuAction::FontDec;
@@ -2611,5 +2634,87 @@ impl ReaderUi {
         let frac = ((x - (layout.track.x + 4)) as f32 / usable as f32).clamp(0.0, 1.0);
         let total = layout.total.max(1);
         (1 + (frac * (total - 1) as f32).round() as i32).clamp(1, total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+
+    #[test]
+    fn menu_layout_has_no_overlaps_and_fits_screen() {
+        let ui = Ui::new(1072, 1448);
+        let lay = ui.menu_layout();
+        let rects = [
+            ui.quit_btn,
+            lay.auto_dl_row,
+            lay.dark_mode_row,
+            lay.lum_dec_btn,
+            lay.lum_inc_btn,
+            lay.wifi_toggle_btn,
+            lay.wifi_networks_btn,
+            lay.tz_dec_btn,
+            lay.tz_reset_btn,
+            lay.tz_inc_btn,
+            lay.update_btn,
+            lay.surprise_btn,
+            lay.back_btn,
+        ];
+        for (i, r) in rects.iter().enumerate() {
+            assert!(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
+            assert!(r.x + r.w <= ui.width, "rect {} exceeds width", i);
+            assert!(r.y + r.h <= ui.height, "rect {} exceeds height", i);
+            for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !rects_overlap(*r, *other),
+                    "rects {} ({:?}) and {} ({:?}) overlap",
+                    i,
+                    r,
+                    j,
+                    other
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_theme_colors_flip_with_dark_mode() {
+        let mut ui = Ui::new(1072, 1448);
+        assert!(!ui.dark_mode);
+        assert_eq!((ui.bg(), ui.fg()), (COLOR_WHITE, COLOR_BLACK));
+        ui.dark_mode = true;
+        assert_eq!((ui.bg(), ui.fg()), (COLOR_BLACK, COLOR_WHITE));
+    }
+
+    #[test]
+    fn longer_progress_bar_fits_containers() {
+        let ui = Ui::new(1072, 1448);
+        assert_eq!(PROGRESS_BAR_W, 175);
+        let bar_total = ui.progress_bar_width();
+        let row_inner = (ui.list_w - 16) - Ui::LIST_TEXT_INSET;
+        assert!(
+            bar_total <= row_inner,
+            "bar {} exceeds library row inner width {}",
+            bar_total,
+            row_inner
+        );
+        let preview_inner = ui.right_w - 32;
+        assert!(
+            bar_total <= preview_inner,
+            "bar {} exceeds preview inner width {}",
+            bar_total,
+            preview_inner
+        );
+        let anki_lay = crate::anki::layout(&ui);
+        let left_x = anki_lay.header.x + 16 + bar_total + 2 * ui.char_w;
+        let max_left_label_w = 8 * ui.char_w;
+        assert!(
+            left_x + max_left_label_w <= anki_lay.header.x + anki_lay.header.w,
+            "anki left label overflows header"
+        );
     }
 }

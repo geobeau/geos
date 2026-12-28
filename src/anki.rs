@@ -2,9 +2,7 @@ use std::collections::VecDeque;
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::ui::{
-    draw_dashed_hline, draw_rect, wrap_text, Rect, SysStatus, Ui, COLOR_BLACK, COLOR_WHITE,
-};
+use crate::ui::{draw_dashed_hline, draw_rect, wrap_text, Rect, SysStatus, Ui};
 
 pub const RATINGS: [&str; 4] = ["Again", "Hard", "Good", "Easy"];
 pub const INTERVALS: [&str; 4] = ["<1m", "6m", "10m", "4d"];
@@ -283,7 +281,8 @@ pub fn hit_test(ui: &Ui, state: &AnkiState, x: u32, y: u32) -> AnkiAction {
 }
 
 pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, status: &SysStatus) {
-    buf.fill(COLOR_BLACK);
+    let (bg, fg) = (ui.bg(), ui.fg());
+    buf.fill(bg);
     ui.draw_status_bar(buf, stride, status);
 
     let lay = layout(ui);
@@ -300,12 +299,11 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
         100
     };
     let bar_y = lay.header.y + ui.line_h / 2 + 6;
-    ui.draw_progress_bar(buf, stride, lay.header.x + 16, bar_y, pct, COLOR_WHITE);
+    ui.draw_progress_bar(buf, stride, lay.header.x + 16, bar_y, pct, fg);
 
     let left_label = format!("{} left", left);
-    let left_x = lay.header.x + 9 * ui.char_w + 116;
-    ui.font
-        .draw_text(buf, stride, left_x, bar_y, &left_label, COLOR_WHITE);
+    let left_x = lay.header.x + 16 + ui.progress_bar_width() + 2 * ui.char_w;
+    ui.font.draw_text(buf, stride, left_x, bar_y, &left_label, fg);
 
     // Card box
     ui.draw_box(buf, stride, lay.card, " Card ");
@@ -326,7 +324,7 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
             for line in &front_lines {
                 let tw = line.chars().count() as i32 * big_cw;
                 let tx = lay.card.x + (lay.card.w - tw) / 2;
-                ui.font_big.draw_text(buf, stride, tx, y, line, COLOR_WHITE);
+                ui.font_big.draw_text(buf, stride, tx, y, line, fg);
                 y += big_ch;
             }
         }
@@ -341,7 +339,7 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
             (lay.card.w - 48).max(0),
             14,
             24,
-            COLOR_WHITE,
+            fg,
         );
 
         if state.revealed {
@@ -352,7 +350,7 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
             for line in &back_lines {
                 let tw = line.chars().count() as i32 * body_cw;
                 let tx = lay.card.x + (lay.card.w - tw) / 2;
-                ui.font.draw_text(buf, stride, tx, y, line, COLOR_WHITE);
+                ui.font.draw_text(buf, stride, tx, y, line, fg);
                 y += body_ch + 4;
             }
 
@@ -360,20 +358,19 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
             let small_cw = ui.font_small.char_w;
             let small_ch = ui.font_small.line_h;
             for (i, &r) in lay.rate_btns.iter().enumerate() {
-                draw_rect(buf, stride, r, COLOR_WHITE);
+                draw_rect(buf, stride, r, fg);
                 let top_y = r.y + (r.h - (body_ch + small_ch + 4)) / 2;
 
                 let label = RATINGS[i];
                 let lw = label.chars().count() as i32 * body_cw;
                 let lx = r.x + (r.w - lw) / 2;
-                ui.font
-                    .draw_text(buf, stride, lx, top_y, label, COLOR_WHITE);
+                ui.font.draw_text(buf, stride, lx, top_y, label, fg);
 
                 let sub = INTERVALS[i];
                 let sw = sub.chars().count() as i32 * small_cw;
                 let sx = r.x + (r.w - sw) / 2;
                 ui.font_small
-                    .draw_text(buf, stride, sx, top_y + body_ch + 4, sub, COLOR_WHITE);
+                    .draw_text(buf, stride, sx, top_y + body_ch + 4, sub, fg);
             }
         } else {
             ui.draw_button(buf, stride, lay.action_row, "Show answer", false);
@@ -386,14 +383,14 @@ pub fn render(buf: &mut [u8], stride: usize, ui: &mut Ui, state: &AnkiState, sta
         let tw = done_title.chars().count() as i32 * big_cw;
         let tx = lay.card.x + (lay.card.w - tw) / 2;
         ui.font_big
-            .draw_text(buf, stride, tx, lay.card.y + 48, done_title, COLOR_WHITE);
+            .draw_text(buf, stride, tx, lay.card.y + 48, done_title, fg);
 
         let mut y = lay.card.y + big_ch + 80;
         for (i, label) in RATINGS.iter().enumerate() {
             let line = format!("{:<6}{:>3}", label, state.counts[i]);
             let lw = line.chars().count() as i32 * ui.char_w;
             let lx = lay.card.x + (lay.card.w - lw) / 2;
-            ui.font.draw_text(buf, stride, lx, y, &line, COLOR_WHITE);
+            ui.font.draw_text(buf, stride, lx, y, &line, fg);
             y += ui.line_h + 8;
         }
 

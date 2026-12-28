@@ -22,7 +22,7 @@ if pidof reader.lua >/dev/null; then
 fi
 
 dd if=/dev/fb0 of=$DUMP bs=1088 count=1448 2>/dev/null
-lipc-set-prop com.lab126.powerd preventScreenSaver 1
+lipc-set-prop com.lab126.powerd preventScreenSaver 0
 lipc-set-prop com.lab126.pillow disableEnablePillow disable
 killall -STOP awesome
 
@@ -30,14 +30,8 @@ JUST_UPDATED=0
 RC=0
 while true; do
     START_TS=$(date +%s)
-    $BIN "$@" &
-    PID=$!
-    ( lipc-wait-event com.lab126.powerd goingToScreenSaver >/dev/null && echo "[geos-launch.sh] going to sleep, stopping geos" && kill $PID 2>/dev/null ) &
-    PW=$!
-    wait $PID
+    $BIN "$@"
     RC=$?
-    pkill -P $PW 2>/dev/null
-    kill $PW 2>/dev/null
     END_TS=$(date +%s)
     ELAPSED=$((END_TS - START_TS))
     echo "[geos-launch.sh] geos exited with $RC (ran ${ELAPSED}s)"
@@ -60,6 +54,7 @@ done
 
 killall -CONT awesome
 $BIN --restore $DUMP
+lipc-set-prop com.lab126.blanket load screensaver
 lipc-set-prop com.lab126.pillow disableEnablePillow enable
 lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home
 lipc-set-prop com.lab126.powerd preventScreenSaver 0
