@@ -1616,7 +1616,13 @@ fn run_settings_menu(
     toast: &mut Option<(String, Instant)>,
 ) -> bool {
     let mut status = read_sys_status();
-    let mut layout = ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+    let mut layout = ui.draw_menu(
+        &mut fb.buf,
+        fb.stride,
+        settings.auto_download,
+        settings.night_mode,
+        &status,
+    );
     if let Some((ref msg, _)) = toast {
         ui.draw_toast(&mut fb.buf, fb.stride, msg);
     }
@@ -1648,7 +1654,13 @@ fn run_settings_menu(
                 OtaResult::Updated { from, to } => {
                     eprintln!("[kr] ota updated {} -> {}, restarting", from, to);
                     let msg = format!("Updated {} -> {}, restarting...", from, to);
-                    let _ = ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+                    let _ = ui.draw_menu(
+                        &mut fb.buf,
+                        fb.stride,
+                        settings.auto_download,
+                        settings.night_mode,
+                        &status,
+                    );
                     ui.draw_toast(&mut fb.buf, fb.stride, &msg);
                     fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
                     thread::sleep(Duration::from_millis(800));
@@ -1682,7 +1694,13 @@ fn run_settings_menu(
 
         if redraw {
             status = read_sys_status();
-            layout = ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+            layout = ui.draw_menu(
+                &mut fb.buf,
+                fb.stride,
+                settings.auto_download,
+                settings.night_mode,
+                &status,
+            );
             if let Some((ref msg, _)) = toast {
                 ui.draw_toast(&mut fb.buf, fb.stride, msg);
             }
@@ -1704,8 +1722,27 @@ fn run_settings_menu(
                 settings.auto_download = !settings.auto_download;
                 library::save_settings(settings);
                 eprintln!("[kr] settings auto_download={}", settings.auto_download);
-                layout = ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+                layout = ui.draw_menu(
+                    &mut fb.buf,
+                    fb.stride,
+                    settings.auto_download,
+                    settings.night_mode,
+                    &status,
+                );
                 fb.refresh_region(layout.auto_dl_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
+            }
+            MenuAction::ToggleNightMode => {
+                settings.night_mode = !settings.night_mode;
+                library::save_settings(settings);
+                eprintln!("[kr] settings night_mode={}", settings.night_mode);
+                layout = ui.draw_menu(
+                    &mut fb.buf,
+                    fb.stride,
+                    settings.auto_download,
+                    settings.night_mode,
+                    &status,
+                );
+                fb.refresh_region(layout.night_mode_row, WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL);
             }
             MenuAction::CheckUpdate => {
                 if ota_rx.is_none() {
@@ -1718,7 +1755,13 @@ fn run_settings_menu(
                         "Checking for GeOS updates...".to_string(),
                         Instant::now() + Duration::from_secs(60),
                     ));
-                    let _ = ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+                    let _ = ui.draw_menu(
+                        &mut fb.buf,
+                        fb.stride,
+                        settings.auto_download,
+                        settings.night_mode,
+                        &status,
+                    );
                     if let Some((ref msg, _)) = toast {
                         ui.draw_toast(&mut fb.buf, fb.stride, msg);
                     }
@@ -1731,8 +1774,13 @@ fn run_settings_menu(
                     AnkiExit::Quit => return true,
                     AnkiExit::Back => {
                         status = read_sys_status();
-                        layout =
-                            ui.draw_menu(&mut fb.buf, fb.stride, settings.auto_download, &status);
+                        layout = ui.draw_menu(
+                            &mut fb.buf,
+                            fb.stride,
+                            settings.auto_download,
+                            settings.night_mode,
+                            &status,
+                        );
                         fb.refresh_full(WAVEFORM_MODE_GC16, UPDATE_MODE_FULL);
                     }
                 }
@@ -1960,9 +2008,12 @@ fn run_reader(
     let (mut chapter, mut page) = if let Some(p) = cli_page {
         book.location_for_global_page((p as i32).max(1))
     } else if let Some(s) = saved {
-        if s.chapter >= 0 && s.chapter_page >= 0 && (s.font_size - font_size).abs() < 0.01 {
-            let max_ch = (book.chapter_count() - 1).max(0);
-            let ch = s.chapter.clamp(0, max_ch);
+        if s.chapter >= 0
+            && s.chapter < book.chapter_count()
+            && s.chapter_page >= 0
+            && (s.font_size - font_size).abs() < 0.01
+        {
+            let ch = s.chapter;
             let ch_pages = book.chapter_pages(ch).max(1);
             (ch, s.chapter_page.clamp(0, ch_pages - 1))
         } else if s.total > 0 {
@@ -2435,10 +2486,17 @@ fn run_reader(
                 if page + 1 < ch_pages {
                     page += 1;
                     moved = true;
-                } else if chapter + 1 < book.chapter_count() {
-                    chapter += 1;
-                    page = 0;
-                    moved = true;
+                } else {
+                    let mut next_ch = chapter + 1;
+                    while next_ch < book.chapter_count() {
+                        if book.chapter_pages(next_ch) > 0 {
+                            chapter = next_ch;
+                            page = 0;
+                            moved = true;
+                            break;
+                        }
+                        next_ch += 1;
+                    }
                 }
                 if moved {
                     render_current(fb, rui, book, chapter, page, night, wave_mode, update_mode)?;
@@ -2452,11 +2510,18 @@ fn run_reader(
                 if page > 0 {
                     page -= 1;
                     moved = true;
-                } else if chapter > 0 {
-                    chapter -= 1;
-                    let prev_pages = book.chapter_pages(chapter).max(1);
-                    page = prev_pages - 1;
-                    moved = true;
+                } else {
+                    let mut prev_ch = chapter - 1;
+                    while prev_ch >= 0 {
+                        let prev_pages = book.chapter_pages(prev_ch);
+                        if prev_pages > 0 {
+                            chapter = prev_ch;
+                            page = prev_pages - 1;
+                            moved = true;
+                            break;
+                        }
+                        prev_ch -= 1;
+                    }
                 }
                 if moved {
                     render_current(fb, rui, book, chapter, page, night, wave_mode, update_mode)?;

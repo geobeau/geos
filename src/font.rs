@@ -52,9 +52,23 @@ impl Font {
         text: &str,
         color: u8,
     ) {
+        self.draw_text_spaced(buf, stride, x, y, text, color, self.char_w);
+    }
+
+    pub fn draw_text_spaced(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: u8,
+        advance: i32,
+    ) {
         if stride == 0 || text.is_empty() {
             return;
         }
+        let adv = advance.max(1);
         let buf_h = (buf.len() / stride) as i32;
         let mut pen_x = x;
 
@@ -67,7 +81,7 @@ impl Font {
 
             let code = ch as u32;
             let is_combining = (0x0300..=0x036F).contains(&code);
-            let x_back = if is_combining { self.char_w } else { 0 };
+            let x_back = if is_combining { adv } else { 0 };
 
             if self.font.lookup_glyph_index(ch) != 0 {
                 let px = self.px;
@@ -113,7 +127,7 @@ impl Font {
             }
 
             if !is_combining {
-                pen_x += self.char_w;
+                pen_x += adv;
             }
         }
     }

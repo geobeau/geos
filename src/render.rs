@@ -1,7 +1,20 @@
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io;
 use std::path::Path;
+use std::ptr;
 use std::time::Instant;
 
-use mupdf::{Colorspace, Context, Document, Error, Matrix};
+use mupdf::Error;
+use mupdf_sys::{
+    fz_bound_page, fz_concat, fz_context, fz_count_chapter_pages, fz_count_chapters,
+    fz_device_gray, fz_document, fz_drop_document, fz_drop_page, fz_drop_pixmap,
+    fz_is_document_reflowable, fz_layout_document, fz_load_chapter_page, fz_new_pixmap_from_page,
+    fz_open_accelerated_document, fz_pixmap_height, fz_pixmap_samples, fz_pixmap_stride,
+    fz_pixmap_width, fz_save_accelerator, fz_scale, fz_set_user_css, fz_translate,
+    mupdf_drop_base_context, mupdf_drop_error, mupdf_error_t, mupdf_new_base_context,
+    mupdf_open_document,
+};
 
 use crate::bookcache::accel_path;
 
@@ -15,7 +28,8 @@ pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 16.0;
 
 pub struct Book {
-    doc: Document,
+    ctx: *mut fz_context,
+    doc: *mut fz_document,
     pub path: String,
     pub width: u32,
     pub height: u32,
@@ -27,40 +41,114 @@ pub struct Book {
     total_pages_cached: Option<i32>,
 }
 
+impl Drop for Book {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.doc.is_null() && !self.ctx.is_null() {
+                fz_drop_document(self.ctx, self.doc);
+                self.doc = ptr::null_mut();
+            }
+            if !self.ctx.is_null() {
+                mupdf_drop_base_context(self.ctx);
+                self.ctx = ptr::null_mut();
+            }
+        }
+    }
+}
+
 impl Book {
     pub fn open(path: &str, w: u32, h: u32, font_size: f32) -> Result<Self, Error> {
+        if !Path::new(path).exists() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("book file not found: {}", path),
+            )));
+        }
+
         let t0 = Instant::now();
-        let mut ctx = Context::get();
-        let _ = ctx.set_user_css(USER_CSS);
+        let c_path = CString::new(path).map_err(Error::Nul)?;
+        let c_css = CString::new(USER_CSS).map_err(Error::Nul)?;
+
+        let ctx = unsafe { mupdf_new_base_context() };
+        if ctx.is_null() {
+            return Err(Error::UnexpectedNullPtr);
+        }
+
+        unsafe {
+            fz_set_user_css(ctx, c_css.as_ptr());
+        }
 
         let accel = accel_path(path, w, h, font_size);
         let accel_hit = accel
             .as_ref()
-            .map(|p| Path::new(p).exists())
+            .map(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
             .unwrap_or(false);
 
-        let mut doc = Document::open(path)?;
+        let doc = if accel_hit {
+            let accel_str = accel.as_deref().unwrap_or("");
+            let c_accel = match CString::new(accel_str) {
+                Ok(s) => s,
+                Err(e) => {
+                    unsafe { mupdf_drop_base_context(ctx) };
+                    return Err(Error::Nul(e));
+                }
+            };
+            unsafe { fz_open_accelerated_document(ctx, c_path.as_ptr(), c_accel.as_ptr()) }
+        } else {
+            let mut err: *mut mupdf_error_t = ptr::null_mut();
+            let d = unsafe { mupdf_open_document(ctx, c_path.as_ptr(), &mut err) };
+            if !err.is_null() {
+                let msg = unsafe {
+                    let m = if !(*err).message.is_null() {
+                        CStr::from_ptr((*err).message)
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        "MuPDF failed to open document".to_string()
+                    };
+                    mupdf_drop_error(err);
+                    if !d.is_null() {
+                        fz_drop_document(ctx, d);
+                    }
+                    mupdf_drop_base_context(ctx);
+                    m
+                };
+                return Err(Error::InvalidArgument(msg));
+            }
+            d
+        };
+
+        if doc.is_null() {
+            unsafe { mupdf_drop_base_context(ctx) };
+            return Err(Error::UnexpectedNullPtr);
+        }
         let doc_ms = t0.elapsed().as_millis();
 
-        let is_reflowable = doc.is_reflowable().unwrap_or(false);
+        let is_reflowable = unsafe { fz_is_document_reflowable(ctx, doc) != 0 };
         let t_layout = Instant::now();
         if is_reflowable {
             let w_pt = w as f32 / PX_PER_PT;
             let h_pt = h as f32 / PX_PER_PT;
-            doc.layout(w_pt, h_pt, font_size)?;
+            unsafe {
+                fz_layout_document(ctx, doc, w_pt, h_pt, font_size);
+            }
         }
         let layout_ms = t_layout.elapsed().as_millis();
 
         let t_count = Instant::now();
-        let (chapter_counts, total_pages_cached) = if !is_reflowable {
-            let pages = doc.page_count().unwrap_or(1).max(1);
-            (vec![Some(pages)], Some(pages))
-        } else if accel_hit {
-            let pages = doc.page_count().unwrap_or(1).max(1);
-            (vec![Some(pages)], Some(pages))
+        let num_chapters = unsafe { fz_count_chapters(ctx, doc).max(1) as usize };
+        let (chapter_counts, total_pages_cached) = if !is_reflowable || accel_hit {
+            let mut counts = Vec::with_capacity(num_chapters);
+            let mut sum = 0i32;
+            for ch in 0..num_chapters {
+                let n = unsafe { fz_count_chapter_pages(ctx, doc, ch as i32).max(0) };
+                counts.push(Some(n));
+                sum += n;
+            }
+            (counts, Some(sum.max(1)))
         } else {
-            // Defer full page count for reflowable EPUBs until background counting runs.
-            (vec![None], None)
+            // Defer full per-chapter page counting for uncached reflowable EPUBs.
+            (vec![None; num_chapters], None)
         };
         let count_ms = t_count.elapsed().as_millis();
 
@@ -72,11 +160,12 @@ impl Book {
             "pending"
         };
         eprintln!(
-            "[kr] open {}: doc {} ms, layout {} ms, count {} ms, accel {}",
-            path, doc_ms, layout_ms, count_ms, accel_state
+            "[kr] open {}: doc {} ms, layout {} ms, count {} ms, chapters {}, accel {}",
+            path, doc_ms, layout_ms, count_ms, num_chapters, accel_state
         );
 
         Ok(Self {
+            ctx,
             doc,
             path: path.to_string(),
             width: w,
@@ -99,16 +188,19 @@ impl Book {
         self.accel_hit = self
             .accel_path
             .as_ref()
-            .map(|p| Path::new(p).exists())
+            .map(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
             .unwrap_or(false);
 
         if self.is_reflowable {
-            let mut ctx = Context::get();
-            let _ = ctx.set_user_css(USER_CSS);
+            let c_css = CString::new(USER_CSS).map_err(Error::Nul)?;
             let w_pt = w as f32 / PX_PER_PT;
             let h_pt = h as f32 / PX_PER_PT;
-            self.doc.layout(w_pt, h_pt, font_size)?;
-            self.chapter_counts = vec![None];
+            let num_chapters = unsafe {
+                fz_set_user_css(self.ctx, c_css.as_ptr());
+                fz_layout_document(self.ctx, self.doc, w_pt, h_pt, font_size);
+                fz_count_chapters(self.ctx, self.doc).max(1) as usize
+            };
+            self.chapter_counts = vec![None; num_chapters];
             self.total_pages_cached = None;
         }
         eprintln!(
@@ -126,6 +218,7 @@ impl Book {
         self.chapter_counts.len().max(1) as i32
     }
 
+    #[allow(dead_code)]
     pub fn is_chapter_counted(&self, ch: i32) -> bool {
         if ch < 0 || ch as usize >= self.chapter_counts.len() {
             return true;
@@ -140,7 +233,7 @@ impl Book {
         if let Some(n) = self.chapter_counts[chapter as usize] {
             return n;
         }
-        let n = self.doc.page_count().unwrap_or(1).max(1);
+        let n = unsafe { fz_count_chapter_pages(self.ctx, self.doc, chapter).max(0) };
         self.chapter_counts[chapter as usize] = Some(n);
         self.recompute_total();
         n
@@ -168,7 +261,7 @@ impl Book {
             }
         }
         if let Some(idx) = best_idx {
-            let n = self.doc.page_count().unwrap_or(1).max(1);
+            let n = unsafe { fz_count_chapter_pages(self.ctx, self.doc, idx as i32).max(0) };
             self.chapter_counts[idx] = Some(n);
             self.recompute_total();
         }
@@ -179,21 +272,21 @@ impl Book {
         if let Some(total) = self.total_pages_cached {
             return total;
         }
-        let n = self.doc.page_count().unwrap_or(1).max(1);
-        for slot in &mut self.chapter_counts {
-            if slot.is_none() {
-                *slot = Some(n);
+        for i in 0..self.chapter_counts.len() {
+            if self.chapter_counts[i].is_none() {
+                let n = unsafe { fz_count_chapter_pages(self.ctx, self.doc, i as i32).max(0) };
+                self.chapter_counts[i] = Some(n);
             }
         }
         self.recompute_total();
-        self.total_pages_cached.unwrap_or(n)
+        self.total_pages_cached.unwrap_or(1)
     }
 
     fn recompute_total(&mut self) {
         let mut sum = 0i32;
         for slot in &self.chapter_counts {
             match slot {
-                Some(n) => sum += *n,
+                Some(n) => sum += (*n).max(0),
                 None => {
                     self.total_pages_cached = None;
                     return;
@@ -203,12 +296,12 @@ impl Book {
         self.total_pages_cached = Some(sum.max(1));
     }
 
-    /// Returns 1-based global page number if all chapters up to `chapter` are counted.
+    /// Returns 1-based global page number if all chapters up to `chapter` and total are counted.
     pub fn global_page(&self, chapter: i32, page: i32) -> Option<i32> {
         let ch = chapter.max(0) as usize;
         let mut offset = 0i32;
         for i in 0..ch.min(self.chapter_counts.len()) {
-            offset += self.chapter_counts[i]?;
+            offset += self.chapter_counts[i]?.max(0);
         }
         let total = self.total_pages_cached?;
         Some((offset + page.max(0) + 1).clamp(1, total))
@@ -219,16 +312,19 @@ impl Book {
         let total = self.count_all_pages().max(1);
         let target = global_page.clamp(1, total) - 1;
         let mut rem = target;
+        let mut last_non_empty: Option<(i32, i32)> = None;
         for (i, slot) in self.chapter_counts.iter().enumerate() {
-            let count = slot.unwrap_or(0).max(1);
+            let count = slot.unwrap_or(0).max(0);
+            if count == 0 {
+                continue;
+            }
             if rem < count {
                 return (i as i32, rem);
             }
+            last_non_empty = Some((i as i32, count - 1));
             rem -= count;
         }
-        let last_ch = self.chapter_counts.len().saturating_sub(1);
-        let last_pg = self.chapter_counts[last_ch].unwrap_or(1).saturating_sub(1);
-        (last_ch as i32, last_pg)
+        last_non_empty.unwrap_or((0, 0))
     }
 
     pub fn render_page(
@@ -240,80 +336,113 @@ impl Book {
         y_offset: usize,
         night: bool,
     ) -> Result<(), Error> {
-        let flat_page = self.flat_page_index(chapter, page);
-        let mupdf_page = self.doc.load_page(flat_page)?;
+        let ch = chapter.clamp(0, self.chapter_count() - 1);
+        let pg_count = self.chapter_pages(ch);
+        let pg_idx = if pg_count > 0 {
+            page.clamp(0, pg_count - 1)
+        } else {
+            0
+        };
+
+        let mupdf_page = unsafe { fz_load_chapter_page(self.ctx, self.doc, ch, pg_idx) };
+        if mupdf_page.is_null() {
+            return Err(Error::UnexpectedNullPtr);
+        }
+
+        let bounds = unsafe { fz_bound_page(self.ctx, mupdf_page) };
+        let bw = (bounds.x1 - bounds.x0).max(1.0);
+        let bh = (bounds.y1 - bounds.y0).max(1.0);
 
         let scale = if self.is_reflowable {
             PX_PER_PT
         } else {
-            let bounds = mupdf_page.bounds()?;
-            let bw = bounds.x1 - bounds.x0;
-            let bh = bounds.y1 - bounds.y0;
-            if bw > 0.0 && bh > 0.0 {
-                (self.width as f32 / bw).min(self.height as f32 / bh)
-            } else {
-                PX_PER_PT
-            }
+            (self.width as f32 / bw).min(self.height as f32 / bh)
         };
 
-        let matrix = Matrix::new_scale(scale, scale);
-        let cs = Colorspace::device_gray();
-        let pixmap = mupdf_page.to_pixmap(&matrix, &cs, false, false)?;
+        let pixmap = unsafe {
+            let ctm = fz_concat(
+                fz_translate(-bounds.x0, -bounds.y0),
+                fz_scale(scale, scale),
+            );
+            let cs = fz_device_gray(self.ctx);
+            let pix = fz_new_pixmap_from_page(self.ctx, mupdf_page, ctm, cs, 0);
+            fz_drop_page(self.ctx, mupdf_page);
+            pix
+        };
+        if pixmap.is_null() {
+            return Err(Error::UnexpectedNullPtr);
+        }
 
-        let pw = (pixmap.width().max(0) as usize).min(self.width as usize);
-        let ph = (pixmap.height().max(0) as usize).min(self.height as usize);
-        let p_stride = pixmap.stride().max(0) as usize;
-        let samples = pixmap.samples();
+        let pw = unsafe { (fz_pixmap_width(self.ctx, pixmap).max(0) as usize).min(self.width as usize) };
+        let ph = unsafe { (fz_pixmap_height(self.ctx, pixmap).max(0) as usize).min(self.height as usize) };
+        let p_stride = unsafe { fz_pixmap_stride(self.ctx, pixmap).max(0) as usize };
+        let samples_ptr = unsafe { fz_pixmap_samples(self.ctx, pixmap) };
 
-        // Clear the page region of the framebuffer to white (0xFF) before blitting,
-        // then invert in-place if night mode is active.
         let region_start = y_offset.saturating_mul(stride);
         if region_start < buf.len() {
             let bg = if night { 0x00u8 } else { 0xFFu8 };
             buf[region_start..].fill(bg);
         }
 
-        let ox = if self.is_reflowable {
-            0
-        } else {
-            (self.width as usize - pw) / 2
-        };
-        let oy = if self.is_reflowable {
-            0
-        } else {
-            (self.height as usize - ph) / 2
-        };
-
-        for row in 0..ph {
-            let src_start = row * p_stride;
-            let dst_start = (y_offset + oy + row) * stride + ox;
-            if src_start + pw > samples.len() || dst_start + pw > buf.len() {
-                break;
-            }
-            if night {
-                for col in 0..pw {
-                    buf[dst_start + col] = 255 - samples[src_start + col];
-                }
+        if !samples_ptr.is_null() && pw > 0 && ph > 0 && p_stride >= pw {
+            let samples = unsafe { std::slice::from_raw_parts(samples_ptr, ph * p_stride) };
+            let ox = (self.width as usize - pw) / 2;
+            let oy = if self.is_reflowable {
+                0
             } else {
-                buf[dst_start..dst_start + pw].copy_from_slice(&samples[src_start..src_start + pw]);
+                (self.height as usize - ph) / 2
+            };
+
+            for row in 0..ph {
+                let src_start = row * p_stride;
+                let dst_start = (y_offset + oy + row) * stride + ox;
+                if src_start + pw > samples.len() || dst_start + pw > buf.len() {
+                    break;
+                }
+                if night {
+                    for col in 0..pw {
+                        buf[dst_start + col] = 255 - samples[src_start + col];
+                    }
+                } else {
+                    buf[dst_start..dst_start + pw]
+                        .copy_from_slice(&samples[src_start..src_start + pw]);
+                }
             }
+        }
+
+        unsafe {
+            fz_drop_pixmap(self.ctx, pixmap);
         }
 
         Ok(())
     }
 
-    fn flat_page_index(&mut self, chapter: i32, page: i32) -> i32 {
-        let ch = chapter.max(0) as usize;
-        let mut offset = 0i32;
-        for i in 0..ch.min(self.chapter_counts.len()) {
-            offset += self.chapter_pages(i as i32);
-        }
-        let max_page = self.doc.page_count().unwrap_or(1).max(1) - 1;
-        (offset + page.max(0)).clamp(0, max_page)
-    }
-
     pub fn save_accel(&self) -> bool {
-        // High-level mupdf 0.8.0 does not expose fz_save_accelerator; keep marker hook.
+        if !self.is_reflowable || self.accel_hit {
+            return false;
+        }
+        let path = match &self.accel_path {
+            Some(p) => p,
+            None => return false,
+        };
+        if let Some(parent) = Path::new(path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = format!("{}.tmp", path);
+        let c_tmp = match CString::new(tmp.as_str()) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        unsafe {
+            fz_save_accelerator(self.ctx, self.doc, c_tmp.as_ptr());
+        }
+        if fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
+            if fs::rename(&tmp, path).is_ok() {
+                eprintln!("[kr] saved accel {}", path);
+                return true;
+            }
+        }
+        let _ = fs::remove_file(&tmp);
         false
     }
 }

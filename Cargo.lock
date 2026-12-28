@@ -413,13 +413,14 @@ dependencies = [
 
 [[package]]
 name = "kindle-reader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "evdev",
  "fontdue",
  "jpeg-decoder",
  "libc",
  "mupdf",
+ "mupdf-sys",
  "png",
  "serde_json",
  "unicode-normalization",

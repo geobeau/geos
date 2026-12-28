@@ -278,6 +278,7 @@ pub enum LibraryAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     ToggleAutoDownload,
+    ToggleNightMode,
     CheckUpdate,
     OpenSurprise,
     Back,
@@ -334,6 +335,7 @@ pub enum SyncDialogAction {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuLayout {
     pub auto_dl_row: Rect,
+    pub night_mode_row: Rect,
     pub update_btn: Rect,
     pub surprise_btn: Rect,
     pub back_btn: Rect,
@@ -666,23 +668,29 @@ impl Ui {
             fill_rect(buf, stride, Rect::new(bar_x, bar_y0, fill_w, bar_h), color);
         }
 
-        // Unfilled portion: light dotted/dithered pattern matching `0x2821ec..0x2822f8`.
+        // Unfilled portion: crisp 1px track outline + higher-contrast 25% dot grid for e-ink.
         if fill_w < bar_w && stride > 0 {
+            let ux0 = bar_x + fill_w;
+            let uw = bar_w - fill_w;
+            fill_rect(buf, stride, Rect::new(ux0, bar_y0, uw, 1), color);
+            fill_rect(buf, stride, Rect::new(ux0, bar_y1 - 1, uw, 1), color);
+            fill_rect(buf, stride, Rect::new(bar_x + bar_w - 1, bar_y0, 1, bar_h), color);
+
             let buf_h = (buf.len() / stride) as i32;
-            let ux0 = (bar_x + fill_w).max(0);
-            let ux1 = (bar_x + bar_w).min(stride as i32);
+            let ux0_c = ux0.max(0);
+            let ux1_c = (bar_x + bar_w).min(stride as i32);
             for py in bar_y0.max(0)..bar_y1.min(buf_h) {
-                if (py - bar_y0) % 4 != 0 {
+                if (py - bar_y0) % 2 != 0 {
                     continue;
                 }
                 let row = py as usize * stride;
-                let mut px = ux0 + if ((py - bar_y0) / 4) % 2 == 0 { 1 } else { 3 };
-                while px < ux1 {
+                let mut px = ux0_c + if ((py - bar_y0) / 2) % 2 == 0 { 0 } else { 1 };
+                while px < ux1_c {
                     let idx = row + px as usize;
                     if idx < buf.len() {
                         buf[idx] = color;
                     }
-                    px += 4;
+                    px += 2;
                 }
             }
         }
@@ -757,10 +765,24 @@ impl Ui {
         );
     }
 
+    const LIST_TEXT_INSET: i32 = 28;
+
+    fn list_title_advance(&self) -> i32 {
+        (self.char_w - 2).max(1)
+    }
+
+    fn list_title_max_chars(&self) -> usize {
+        ((self.list_w - 16 - Self::LIST_TEXT_INSET - 8) / self.list_title_advance()).max(1) as usize
+    }
+
+    fn list_author_max_chars(&self) -> usize {
+        ((self.list_w - 16 - Self::LIST_TEXT_INSET - 8) / self.font_small.char_w).max(1) as usize
+    }
+
     fn book_row_lines(&self, book: &Book) -> (Vec<String>, Option<String>) {
-        let title_lines = wrap_text(&book.title, self.max_chars, 2);
+        let title_lines = wrap_text(&book.title, self.list_title_max_chars(), 2);
         let author_line = if !book.author.is_empty() {
-            wrap_text(&book.author, self.max_chars, 1)
+            wrap_text(&book.author, self.list_author_max_chars(), 1)
                 .into_iter()
                 .next()
         } else {
@@ -929,25 +951,22 @@ impl Ui {
                 let fg = if is_sel { COLOR_BLACK } else { COLOR_WHITE };
 
                 let is_remote_only = book.remote.is_some();
-                let prefix_ch = if is_remote_only {
-                    self.remote_icon
-                } else {
-                    ' '
-                };
+                let text_x = row_x + Self::LIST_TEXT_INSET;
+                let title_adv = self.list_title_advance();
                 let mut ty = cur_y + 4;
                 for (li, line) in title_lines.iter().enumerate() {
-                    let text = if li == 0 {
-                        format!("{} {}", prefix_ch, line)
-                    } else {
-                        format!("  {}", line)
-                    };
-                    self.font.draw_text(buf, stride, row_x + 4, ty, &text, fg);
+                    if li == 0 && is_remote_only {
+                        let icon_s = self.remote_icon.to_string();
+                        self.font
+                            .draw_text(buf, stride, row_x + 6, ty, &icon_s, fg);
+                    }
+                    self.font
+                        .draw_text_spaced(buf, stride, text_x, ty, line, fg, title_adv);
                     ty += self.line_h;
                 }
                 if let Some(ref author) = author_line {
-                    let atext = format!("  {}", author);
                     self.font_small
-                        .draw_text(buf, stride, row_x + 4, ty, &atext, fg);
+                        .draw_text(buf, stride, text_x, ty, author, fg);
                     ty += self.font_small.line_h;
                 }
 
@@ -957,17 +976,10 @@ impl Ui {
                         .as_ref()
                         .map(|r| r.size as f64 / (1024.0 * 1024.0))
                         .unwrap_or(0.0);
-                    let meta = format!("  {} {:.1} MB", book.format.to_uppercase(), sz_mb);
-                    self.font.draw_text(buf, stride, row_x + 4, ty, &meta, fg);
+                    let meta = format!("{} {:.1} MB", book.format.to_uppercase(), sz_mb);
+                    self.font.draw_text(buf, stride, text_x, ty, &meta, fg);
                 } else {
-                    self.draw_progress_bar(
-                        buf,
-                        stride,
-                        row_x + 4 + self.char_w,
-                        ty,
-                        book.percent,
-                        fg,
-                    );
+                    self.draw_progress_bar(buf, stride, text_x, ty, book.percent, fg);
                 }
 
                 self.row_rects.push((row_rect, list_pos));
@@ -1238,27 +1250,31 @@ impl Ui {
 
         // Section 1: BookOrbit (`y = 92..256`)
         let auto_dl_row = Rect::new(btn_x, 134, btn_w, btn_h);
-        // Section 2: System / OTA Update (`y = 288..452`)
-        let update_btn = Rect::new(btn_x, 330, btn_w, btn_h);
-        // Section 3: Beta / Surprise (`y = 484..648`)
-        let surprise_btn = Rect::new(btn_x, 526, btn_w, btn_h);
+        // Section 2: Appearance / Night mode (`y = 288..452`)
+        let night_mode_row = Rect::new(btn_x, 330, btn_w, btn_h);
+        // Section 3: System / OTA Update (`y = 484..648`)
+        let update_btn = Rect::new(btn_x, 526, btn_w, btn_h);
+        // Section 4: Beta / Surprise (`y = 680..844`)
+        let surprise_btn = Rect::new(btn_x, 722, btn_w, btn_h);
         // Bottom Back button
         let back_btn = Rect::new(box_x, self.height - 116, box_w, btn_h);
 
         MenuLayout {
             auto_dl_row,
+            night_mode_row,
             update_btn,
             surprise_btn,
             back_btn,
         }
     }
 
-    /// Renders the Settings / Menu screen (`0x280ffc..0x281c10` + `" System "` OTA `"Update GeOS"` button).
+    /// Renders the Settings / Menu screen with BookOrbit, Appearance, System OTA, and Beta sections.
     pub fn draw_menu(
         &mut self,
         buf: &mut [u8],
         stride: usize,
         auto_download: bool,
+        night_mode: bool,
         status: &SysStatus,
     ) -> MenuLayout {
         buf.fill(COLOR_BLACK);
@@ -1360,8 +1376,27 @@ impl Ui {
             ly += self.line_h;
         }
 
-        // Section 2: System (OTA Update button)
-        let sys_box = Rect::new(box_x, 288, box_w, 164);
+        // Section 2: Appearance (Night mode toggle)
+        let app_box = Rect::new(box_x, 288, box_w, 164);
+        self.draw_box(buf, stride, app_box, " Appearance ");
+        draw_rect(buf, stride, layout.night_mode_row, COLOR_WHITE);
+        let nm_toggle = if night_mode { "[ON]" } else { "[OFF]" };
+        let nm_tw = nm_toggle.chars().count() as i32 * self.char_w;
+        let nm_tx = layout.night_mode_row.x + layout.night_mode_row.w - nm_tw - 20;
+        let nm_y = layout.night_mode_row.y + (layout.night_mode_row.h - self.line_h) / 2;
+        self.font
+            .draw_text(buf, stride, nm_tx, nm_y, nm_toggle, COLOR_WHITE);
+        self.font.draw_text(
+            buf,
+            stride,
+            layout.night_mode_row.x + 20,
+            nm_y,
+            "Night mode",
+            COLOR_WHITE,
+        );
+
+        // Section 3: System (OTA Update button)
+        let sys_box = Rect::new(box_x, 484, box_w, 164);
         self.draw_box(buf, stride, sys_box, " System ");
         draw_rect(buf, stride, layout.update_btn, COLOR_WHITE);
         let uy = layout.update_btn.y + (layout.update_btn.h - self.line_h) / 2;
@@ -1384,8 +1419,8 @@ impl Ui {
             COLOR_WHITE,
         );
 
-        // Section 3: Beta (Anki flashcard launcher)
-        let beta_box = Rect::new(box_x, 484, box_w, 164);
+        // Section 4: Beta (Anki flashcard launcher)
+        let beta_box = Rect::new(box_x, 680, box_w, 164);
         self.draw_box(buf, stride, beta_box, " Beta ");
         draw_rect(buf, stride, layout.surprise_btn, COLOR_WHITE);
         let sy = layout.surprise_btn.y + (layout.surprise_btn.h - self.line_h) / 2;
@@ -1418,6 +1453,9 @@ impl Ui {
         }
         if layout.auto_dl_row.contains(x, y) {
             return MenuAction::ToggleAutoDownload;
+        }
+        if layout.night_mode_row.contains(x, y) {
+            return MenuAction::ToggleNightMode;
         }
         if layout.update_btn.contains(x, y) {
             return MenuAction::CheckUpdate;
