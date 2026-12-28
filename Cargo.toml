@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-mupdf = "0.8.0"
+mupdf = { version = "0.8.0", default-features = false, features = ["epub", "html", "img", "svg", "base14-fonts"] }
 fontdue = "0.9.5"
 evdev = "0.13.2"
 libc = "0.2"
